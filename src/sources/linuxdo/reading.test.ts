@@ -435,7 +435,7 @@ describe('LinuxDo reading transport', () => {
     const responseText = JSON.stringify({ fixture: 'PRIVATE_BODY_正文' });
     const fetcher = vi.fn<Fetcher>(async (url, init) => {
       expect(diagnosticTraceForRequest(init)).toBeDefined();
-      const nativeHeaders = new Headers(withNativeDiagnosticRequest(init)?.headers);
+      const nativeHeaders = new Headers(withNativeDiagnosticRequest(init, { latencyMs: 0 })?.headers);
       expect(nativeHeaders.get('X-WZ-Diagnostic-Request')).toBe(diagnosticRequestFields(init).requestId);
       if (url.endsWith('/session/csrf')) return json({ csrf: 'PRIVATE_CSRF' });
       if (url.includes('/topics/timings')) {
@@ -468,9 +468,14 @@ describe('LinuxDo reading transport', () => {
     );
     const visitTrace = beginDiagnosticTrace('source', 'getTopic', { source: 'linuxdo' });
     const topicFetcher = withDiagnosticFetcher(visitTrace, fetcher);
-    await fetchLinuxDoJson(`/t/${topicId}.json`, { track_visit: 'true' }, { fetcher: topicFetcher, trackView: true });
+    const visitOptions = { fetcher: topicFetcher, trackView: true };
+    await fetchLinuxDoJson(`/t/${topicId}.json`, { track_visit: 'true' }, visitOptions);
     await fetchLinuxDoJson(`/t/${topicId}.json`, undefined, { fetcher: topicFetcher });
-    expect(fetcher).toHaveBeenCalledTimes(5);
+    await fetchLinuxDoJson(`/t/${topicId}/posts.json`, { 'post_ids[]': [101, 102] }, visitOptions);
+    expect(fetcher).toHaveBeenCalledTimes(6);
+    const batchHeaders = new Headers(fetcher.mock.calls.at(-1)?.[1]?.headers);
+    expect(batchHeaders.has('Discourse-Track-View')).toBe(false);
+    expect(batchHeaders.has('Discourse-Track-View-Topic-Id')).toBe(false);
     expect(fetcher.mock.calls.filter(([url]) => url.endsWith('/session/csrf'))).toHaveLength(1);
     const submitted = events.filter((event) => event.topicTimeMs !== undefined);
     expect(submitted).toMatchObject([

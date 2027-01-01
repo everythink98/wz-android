@@ -167,8 +167,12 @@ void configure(SSL* ssl, const std::vector<uint8_t>& config, int capabilities) {
             SSL_set_max_proto_version(ssl, TLS1_3_VERSION), "TLS_CONFIG");
     const uint16_t groups[] = {SSL_GROUP_X25519_MLKEM768, SSL_GROUP_X25519,
                                SSL_GROUP_SECP256R1, SSL_GROUP_SECP384R1};
-    require(SSL_set1_group_ids(ssl, groups, std::size(groups)) &&
-            SSL_set1_client_key_shares(ssl, groups, 2) &&
+    // The initial shares are a subsequence of the supported groups. BoringSSL
+    // generates fresh shares, including when the server selects a deferred group.
+    const size_t firstGroup = (capabilities & webview::kNoHybridGroup) ? 1 : 0;
+    const size_t firstShare = (capabilities & webview::kGroupMask) ? 1 : 0;
+    require(SSL_set1_group_ids(ssl, groups + firstGroup, std::size(groups) - firstGroup) &&
+            SSL_set1_client_key_shares(ssl, groups + firstShare, 2 - firstShare) &&
             SSL_set_strict_cipher_list(ssl, "ALL:!aPSK:!ECDSA+SHA1:!3DES"), "TLS_CONFIG");
     const uint16_t algorithms[] = {
         SSL_SIGN_ML_DSA_44, SSL_SIGN_ML_DSA_65, SSL_SIGN_ML_DSA_87,
@@ -180,8 +184,10 @@ void configure(SSL* ssl, const std::vector<uint8_t>& config, int capabilities) {
             "TLS_CONFIG");
     const uint8_t alpn[] = {2, 'h', '2', 8, 'h', 't', 't', 'p', '/', '1', '.', '1'};
     require(SSL_set_alpn_protos(ssl, alpn, sizeof(alpn)) == 0, "TLS_ALPN");
-    SSL_set_alps_use_new_codepoint(ssl, 1);
-    require(SSL_add_application_settings(ssl, alpn + 1, 2, nullptr, 0), "TLS_ALPS");
+    if (!(capabilities & webview::kNoAlps)) {
+        SSL_set_alps_use_new_codepoint(ssl, !(capabilities & webview::kLegacyAlps));
+        require(SSL_add_application_settings(ssl, alpn + 1, 2, nullptr, 0), "TLS_ALPS");
+    }
     SSL_enable_ocsp_stapling(ssl);
     SSL_enable_signed_cert_timestamps(ssl);
     SSL_set_permute_extensions(ssl, 1);
@@ -226,6 +232,8 @@ TlsResult handshake(JNIEnv* env, jclass trustClass, int fd, const std::string& h
     SSL_CTX_set_grease_enabled(ctx.get(), 1);
     SSL_CTX_set_suppress_signature_grease(ctx.get(),
                                           (capabilities & webview::kNoSignatureGrease) != 0);
+    if (capabilities & webview::kClientHelloPadding)
+        SSL_CTX_set_client_hello_padding(ctx.get(), webview::clientHelloPadding);
     bssl::UniquePtr<SSL> ssl(SSL_new(ctx.get()));
     SSL* s = ssl.get();
     require(s && SSL_set_tlsext_host_name(s, host.c_str()) && SSL_set_fd(s, fd) &&

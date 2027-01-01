@@ -304,6 +304,12 @@ export function safeScreen(value: string | undefined) {
   return value && screenValues.has(value) ? value : 'unknown';
 }
 
+const networkTypes = closedValues('offline', 'vpn', 'wifi', 'cellular', 'ethernet', 'unknown');
+
+export function safeNetworkType(value: string | undefined) {
+  return value && networkTypes.has(value) ? value : 'unknown';
+}
+
 export function safeSessionStatus(value: string | undefined): DiagnosticSessionStatus {
   return value && sessionStateValues.has(value) ? value : 'unknown';
 }
@@ -686,6 +692,7 @@ const categoricalFieldValues = {
   site: closedValues(...sessionSources),
   variant: parserVariantValues,
   channel: closedValues('data', 'direct', 'managed', 'native', 'remote', 'unsupported', 'webview'),
+  networkType: networkTypes,
   state: stateValues,
   previousState: transitionStates,
   nextState: transitionStates,

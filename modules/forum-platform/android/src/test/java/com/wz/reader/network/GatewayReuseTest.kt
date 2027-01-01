@@ -12,6 +12,12 @@ class GatewayReuseTest : DohTestFixture() {
     assertEquals(0L, GatewayReuse.waitMs(unknown, 10_000) { 0 })
     assertEquals(40L, GatewayReuse.waitMs(unknown, 10_000) { 105 })
     val skipped = { error("No pool lookup needed") }
+    val boundary = DohQueries.AddressTiming.Measured(35, 105)
+    assertEquals(0L, GatewayReuse.waitMs(boundary, 6200, skipped))
+    assertEquals(0L, GatewayReuse.waitMs(boundary, 6201) { 79 })
+    assertEquals(40L, GatewayReuse.waitMs(boundary, 6201) { 80 })
+    assertEquals(0L, GatewayReuse.waitMs(DohQueries.AddressTiming.Measured(34, 105), 6201, skipped))
+    assertEquals(0L, GatewayReuse.waitMs(DohQueries.AddressTiming.Measured(35, 106), 6201, skipped))
     assertEquals(0L, GatewayReuse.waitMs(near, 6_000, skipped))
     assertEquals(0L, GatewayReuse.waitMs(DohQueries.AddressTiming.Measured(15, 2), 10_000, skipped))
     assertEquals(0L, GatewayReuse.waitMs(DohQueries.AddressTiming.Measured(240, 215), 10_000, skipped))

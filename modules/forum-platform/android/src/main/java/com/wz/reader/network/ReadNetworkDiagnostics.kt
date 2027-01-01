@@ -94,8 +94,10 @@ internal class GatewayTiming(private val nanoTime: () -> Long = System::nanoTime
   private var reused: Boolean? = null
   private var addressFamily: String? = null
   private var addressCount = 0
+  private var proxyLoopback: Boolean? = null
   private var gatewayBudgetMs: Int? = null
-  var proxy: Proxy.Type? = null
+  var upstream: GatewayUpstream? = null
+  var transport: Transport.Timing? = null
 
   @Synchronized fun enter(next: GatewayStage?) {
     val index = stage?.ordinal ?: return
@@ -109,6 +111,11 @@ internal class GatewayTiming(private val nanoTime: () -> Long = System::nanoTime
   fun resolved(addresses: List<InetAddress>) {
     addressFamily = readNetworkAddressFamilies(addresses)
     addressCount = addresses.size
+    if (upstream?.proxy?.let { it != Proxy.NO_PROXY } == true) {
+      proxyLoopback = addresses.firstOrNull()?.isLoopbackAddress?.takeIf { local ->
+        addresses.all { it.isLoopbackAddress == local }
+      }
+    }
   }
 
   fun executing(budgetMs: Int) {
@@ -121,20 +128,26 @@ internal class GatewayTiming(private val nanoTime: () -> Long = System::nanoTime
     reused = connectionReused
   }
 
-  fun record(tag: RequestDiagnosticTag, call: Call, canceled: GatewayCancelReason?, failure: Transport.Failure? = null) {
+  fun record(tag: RequestDiagnosticTag?, call: Call, canceled: GatewayCancelReason?, failure: Transport.Failure? = null) {
     enter(null)
     val fields = linkedMapOf<String, Any>(
       "operation" to "request", "phase" to "gateway-exchange",
       "source" to (readNetworkDiagnosticSource(call.request()) ?: "anonymous"),
       "callId" to opaqueNetworkIdentity(call)
     )
-    tag.putFields(fields)
-    proxy?.let { fields["proxyType"] = it.name.lowercase(Locale.ROOT) }
+    tag?.putFields(fields)
+    call.request().tag(ImageDiagnosticTag::class.java)?.putFields(fields)
+    upstream?.let {
+      fields["proxyType"] = it.proxy.type().name.lowercase(Locale.ROOT)
+      fields["routeMode"] = it.route.label
+    }
+    proxyLoopback?.let { fields["proxyLoopback"] = it }
     addressFamily?.let {
       fields["addressFamily"] = it
       fields["addressCount"] = addressCount
     }
     gatewayBudgetMs?.let { fields["gatewayBudgetMs"] = it }
+    transport?.putTimingFields(fields)
     for (step in GatewayStage.entries) {
       val nanos = spent[step.ordinal]
       if (nanos >= 0) fields[step.field] = TimeUnit.NANOSECONDS.toMillis(nanos)
@@ -156,6 +169,28 @@ internal class GatewayTiming(private val nanoTime: () -> Long = System::nanoTime
     }
     ReadNetworkDiagnostics.record(fields)
   }
+}
+
+// Missing stages (e.g. TLS on a reused connection) differ from sub-ms stages.
+private fun Transport.Timing.putTimingFields(fields: MutableMap<String, Any>) {
+  fun observed(key: String, value: Long) {
+    if (value >= 0) fields[key] = value
+  }
+  fields["transportPhase"] = phase.name.lowercase(Locale.ROOT)
+  observed("transportQueueMs", queueMs)
+  observed("tcpConnectMs", connectMs)
+  observed("proxyHandshakeMs", proxyMs)
+  observed("tlsHandshakeMs", tlsMs)
+  observed("transportSendMs", sendMs)
+  observed("responseWaitMs", headersMs)
+  observed("dialRounds", dialRounds)
+  observed("transportConnectionId", connectionId)
+  observed("connectionRequestIndex", requestIndex)
+  observed("streamsAtSubmit", siblings)
+  observed("tcpRttStartUs", initialRttUs)
+  observed("tcpRttEndUs", finalRttUs)
+  observed("tcpRetransmits", retransmits)
+  observed("tcpUnacked", unacked)
 }
 
 internal object DiagnosticIds {
@@ -593,7 +628,7 @@ private class ReadNetworkEventListener(
   }
 
   private fun recordBodyEnd(byteCount: Long) {
-    if (call.request().tag(ImageDiagnosticTag::class.java) != null) {
+    if (requestTag != null || call.request().tag(ImageDiagnosticTag::class.java) != null) {
       record("response-body-end") { put("byteCount", byteCount) }
     }
   }

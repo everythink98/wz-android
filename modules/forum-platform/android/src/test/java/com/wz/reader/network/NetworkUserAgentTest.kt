@@ -45,35 +45,117 @@ import org.robolectric.annotation.LooperMode
 class NetworkUserAgentTest {
   private var previousHttpAgent: String? = null
 
+  private fun observe(vararg samples: Int): Int {
+    val readings = samples.iterator()
+    return WebViewCapabilities.consensus { readings.nextInt() }
+  }
+
   @Test fun providerConsensusPreservesAnObservedAbsenceAndRejectsDisagreement() {
-    for (value in 0..7) {
-      assertEquals(value, WebViewCapabilities.consensus(value, value, value))
-      assertEquals(value, WebViewCapabilities.preferences(value))
-      assertEquals(WebViewCapabilities.UNKNOWN, WebViewCapabilities.consensus(value, value xor 4, value))
+    for (alps in listOf(0, 8, 16)) for (groups in listOf(0, 32, 64)) {
+      for (other in 0..7) for (padding in listOf(0, 128)) {
+        val value = alps or groups or other or padding
+        assertEquals(value, observe(value, value, value))
+        assertEquals(value, WebViewCapabilities.preferences(value))
+        for (changed in listOf(4, 8, 16, 32, 64, 128)) {
+          assertEquals(WebViewCapabilities.UNKNOWN, observe(value, value xor changed, value))
+        }
+      }
     }
-    for (value in listOf(-1, 8, Int.MAX_VALUE)) {
-      assertEquals(WebViewCapabilities.UNKNOWN, WebViewCapabilities.consensus(value, value, value))
+    for (value in listOf(-1, 8 or 16, 32 or 64, 128 or 256, 512, Int.MAX_VALUE)) {
+      assertEquals(WebViewCapabilities.UNKNOWN, observe(value))
       assertEquals(0, WebViewCapabilities.preferences(value))
     }
+  }
+
+  @Test fun longRandomOffersCannotDecidePaddingOrHideOtherDisagreements() {
+    val base = 2 or 8 or 32
+    val large = base or 256
+    for (confirmed in listOf(base, base or 128)) {
+      assertEquals(confirmed, observe(large, confirmed, large, confirmed, large, confirmed))
+      assertEquals(WebViewCapabilities.UNKNOWN, observe(large, confirmed, large xor 8))
+      assertEquals(WebViewCapabilities.UNKNOWN, observe(confirmed, large, confirmed xor 128))
+      assertEquals(WebViewCapabilities.UNKNOWN, observe(confirmed, confirmed, large, -1))
+    }
+    var count = 0
+    val provisional = WebViewCapabilities.consensus {
+      check(++count <= 32)
+      if (count <= 2) base or 128 else large
+    }
+    assertEquals(32, count)
+    assertEquals(base, WebViewCapabilities.preferences(provisional))
+    val storage = RuntimeEnvironment.getApplication().getSharedPreferences("partial-provider", Context.MODE_PRIVATE)
+    val cache = WebViewCapabilityCache(storage, "webview")
+    cache.save(provisional)
+    assertEquals(WebViewCapabilities.UNKNOWN, cache.read())
   }
 
   @Test fun oldProviderRecordMustBeRemeasuredEvenWhenThePackageAndVersionAreUnchanged() {
     val storage = RuntimeEnvironment.getApplication().getSharedPreferences("provider-upgrade", Context.MODE_PRIVATE)
     val provider = "webview/138/36/36/191"
-    storage.edit().putString("provider", provider).putInt("options", 2).apply()
     val cache = WebViewCapabilityCache(storage, provider)
+    for (old in listOf(provider, "v2/$provider", "v3/$provider")) {
+      storage.edit().putString("provider", old).putInt("options", 2).apply()
+      assertEquals(WebViewCapabilities.UNKNOWN, cache.read())
+    }
+    cache.save(observe(6, 2, 6))
     assertEquals(WebViewCapabilities.UNKNOWN, cache.read())
-    cache.save(WebViewCapabilities.consensus(6, 2, 6))
-    assertEquals(WebViewCapabilities.UNKNOWN, cache.read())
-    cache.save(WebViewCapabilities.consensus(6, 6, 6))
-    assertEquals(6, WebViewCapabilityCache(storage, provider).read())
+    val observed = 6 or 8 or 32 or 128
+    cache.save(observe(observed, observed, observed))
+    assertEquals(observed, WebViewCapabilityCache(storage, provider).read())
     assertEquals(WebViewCapabilities.UNKNOWN, WebViewCapabilityCache(storage, "webview/158/37/36/191").read())
-    storage.edit().putInt("options", 8).apply()
-    assertEquals(WebViewCapabilities.UNKNOWN, cache.read())
+    for (invalid in listOf(8 or 16, 32 or 64, 256, 512, -1)) {
+      storage.edit().putInt("options", invalid).apply()
+      assertEquals(WebViewCapabilities.UNKNOWN, cache.read())
+    }
     storage.edit().putString("options", "damaged").apply()
     assertEquals(WebViewCapabilities.UNKNOWN, cache.read())
     cache.save(1)
     assertEquals(1, WebViewCapabilityCache(storage, provider).read())
+  }
+
+  @Test fun lastSampleCanConfirmOrInvalidateTheEntireForegroundObservation() {
+    val base = 2 or 32
+    val large = base or 256
+    val storage = RuntimeEnvironment.getApplication().getSharedPreferences("last-sample", Context.MODE_PRIVATE)
+    val cache = WebViewCapabilityCache(storage, "provider")
+    val before = storage.all
+    val oversized = observe(*IntArray(32) { large })
+    assertEquals(base, WebViewCapabilities.preferences(oversized))
+    cache.save(oversized)
+    assertEquals(before, storage.all)
+    val confirmed = base or 128
+    val samples = IntArray(32) { if (it < 29) large else confirmed }
+    assertEquals(confirmed, observe(*samples))
+    for (conflict in listOf(base, confirmed xor 4, large xor 2)) {
+      samples[31] = conflict
+      val result = observe(*samples)
+      assertEquals(WebViewCapabilities.UNKNOWN, result)
+      cache.save(result)
+      assertEquals(before, storage.all)
+    }
+  }
+
+  @Test fun concurrentCloseAndOwnerReplacementDiscardAlreadyPostedObservations() {
+    val main = shadowOf(Looper.getMainLooper())
+    val callbacks = mutableListOf<String>()
+    val executor = java.util.concurrent.Executors.newFixedThreadPool(2)
+    try {
+      val first = org.robolectric.Robolectric.buildActivity(android.app.Activity::class.java).setup()
+      // Inline measurement on the main thread posts an inconclusive result.
+      // Hold the looper until both close calls have returned.
+      val old = WebViewCapabilities.observe(first.get(), Executor(Runnable::run)) { callbacks.add("old") }
+      val start = CountDownLatch(1)
+      val closing = List(2) { executor.submit { start.await(); old.close() } }
+      start.countDown()
+      closing.forEach { it.get(2, TimeUnit.SECONDS) }
+      first.pause().stop().destroy()
+      val next = org.robolectric.Robolectric.buildActivity(android.app.Activity::class.java).setup()
+      WebViewCapabilities.observe(next.get(), Executor(Runnable::run)) { callbacks.add("current") }.use {
+        main.idle()
+        assertEquals(listOf("current"), callbacks)
+      }
+      next.pause().stop().destroy()
+    } finally { executor.shutdownNow() }
   }
 
   @Test fun providerObservationWaitsForSharedStartupAndSkipsPausedActivities() {

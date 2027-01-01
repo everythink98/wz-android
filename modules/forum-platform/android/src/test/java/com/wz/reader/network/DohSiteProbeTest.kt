@@ -44,7 +44,7 @@ class DohSiteProbeTest : DohTestFixture() {
       override fun connectFailed(uri: java.net.URI, address: java.net.SocketAddress, failure: IOException) = Unit
     }
     probe(null) { request, plan, _ ->
-      assertSame(proxy, plan.upstream(request.url, selector))
+      assertSame(proxy, plan.upstream(request.url, selector).proxy)
       assertNull(plan.answer)
       assertNull(request.header("Cookie"))
       assertNotSame(published, plan.owner)

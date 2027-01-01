@@ -87,11 +87,13 @@ class H2 final : public Protocol {
     // nghttp2 calls beforeSend once for a HEADERS block, including any
     // CONTINUATION chunks. The next non-DATA frame replaces this ID.
     int32_t outputStream = 0;
-    enum class State { open, retiring, closed } state = State::open;
-    // Count accepted response frames, not SETTINGS, PINGs or local pipe progress.
-    // A different stream advancing during a wait is evidence the session still works.
-    uint64_t responseProgress = 0;
+    enum class State { open, unconfirmed, retiring, closed } state = State::open;
     size_t alpsAcks = 0;
+
+    void responded(Channel& ch) {
+        ch.lastResponse = ++responseProgress;
+        if (state == State::unconfirmed) state = State::open;
+    }
 
     // ALPS SETTINGS replace the server preface and are already acknowledged
     // (draft-vvv-httpbis-alps section 3). Only SETTINGS enter the decoder.
@@ -204,7 +206,7 @@ class H2 final : public Protocol {
             }
             if (!ch->request->headers(ch->status, std::move(ch->fields)))
                 return ch->reset(session, "H2_HEADERS_REJECTED");
-            ch->lastResponse = ++self.responseProgress;
+            self.responded(*ch);
             ch->response = Channel::Response::body;
         }
         if (frame->hd.flags & NGHTTP2_FLAG_END_STREAM) {
@@ -229,7 +231,7 @@ class H2 final : public Protocol {
         if (ch->response != Channel::Response::body || n > responseWindow ||
             ch->request->buffered() > responseWindow - n || !ch->request->body({bytes, n}))
             return ch->reset(session, "H2_BODY_REJECTED");
-        if (n) ch->lastResponse = ++self.responseProgress;
+        if (n) self.responded(*ch);
         return 0;
     } catch (...) {
         return NGHTTP2_ERR_CALLBACK_FAILURE;
@@ -279,11 +281,15 @@ public:
     }
 
     bool draining() const override {
-        return state != State::open || !nghttp2_session_check_request_allowed(session.get());
+        if (state == State::retiring || state == State::closed ||
+            !nghttp2_session_check_request_allowed(session.get())) return true;
+        // Only a remaining stream could still confirm this connection.
+        return state == State::unconfirmed && std::none_of(channels.begin(), channels.end(),
+            [](const Channel& ch) { return ch.request != nullptr; });
     }
 
     size_t capacity() const override {
-        if (draining()) return 0;
+        if (state != State::open || draining()) return 0;
         auto peer = nghttp2_session_get_remote_settings(session.get(), NGHTTP2_SETTINGS_MAX_CONCURRENT_STREAMS);
         size_t available = std::min<size_t>(peer, channels.size());
         for (const auto& ch : channels) if (ch.request && available) --available;
@@ -317,10 +323,15 @@ public:
     void cancel(const Stream& request, CancelReason reason) override {
         for (auto& ch : channels) {
             if (ch.request && ch.request == request) {
-                if (reason == CancelReason::timeout && ch.upload != Channel::Upload::queued &&
-                    ch.remaining == 0 && !request->buffered() && ch.lastResponse == responseProgress) {
-                    // No reply progressed during this wait. Drain siblings, never replay the timed-out stream.
-                    state = State::retiring;
+                if (ch.upload != Channel::Upload::queued && ch.remaining == 0 && !request->buffered() &&
+                    ch.lastResponse == responseProgress) {
+                    if (reason == CancelReason::timeout) state = State::retiring;
+                    // Outer deadlines arrive as caller cancellation. Do not infer a
+                    // timeout, but require peer evidence before adding more work to
+                    // a connection with a fully written, unanswered read.
+                    else if (state == State::open && request->length == -1 && request->headersWritten &&
+                             ch.response == Channel::Response::headers)
+                        state = State::unconfirmed;
                 }
                 check(nghttp2_submit_rst_stream(session.get(), NGHTTP2_FLAG_NONE, ch.id, NGHTTP2_CANCEL));
                 ch = {};
@@ -350,6 +361,8 @@ public:
         Output chunk{{bytes, static_cast<size_t>(n)}, {}};
         if (n && outputStream) {
             if (const auto* ch = find(outputStream)) chunk.owner = ch->request;
+            chunk.endsHeaders = n >= 9 && (bytes[3] == NGHTTP2_HEADERS || bytes[3] == NGHTTP2_CONTINUATION) &&
+                                (bytes[4] & NGHTTP2_FLAG_END_HEADERS);
         }
         return chunk;
     }

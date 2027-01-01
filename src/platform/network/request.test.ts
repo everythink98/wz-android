@@ -6,6 +6,7 @@ import {
   isDefinitiveHttpRejection,
   prepareDeferredRequestToSend,
   prepareRequestToSend,
+  requestTimeoutMs,
   withAbortableTimeout,
   withRequestBeforeSend,
   withUploadTransport,
@@ -232,6 +233,7 @@ describe('abortable observation ownership', () => {
     const parent = new AbortController();
     const pending = Promise.withResolvers<Response>();
     const fetcher = vi.fn((_input: string, init?: RequestInit) => {
+      expect(requestTimeoutMs({ ...init })).toBe(100);
       cancelRequestTimeoutForFallback(init);
       cancelRequestTimeoutForFallback(init);
       return pending.promise;

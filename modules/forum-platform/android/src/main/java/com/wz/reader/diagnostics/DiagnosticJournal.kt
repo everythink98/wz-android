@@ -485,6 +485,8 @@ object DiagnosticJournal {
       "addressFamily" to setOf("ipv4", "ipv6", "ipv4,ipv6", "unknown"),
       "protocol" to setOf("http/1.0", "http/1.1", "h2_prior_knowledge", "h2", "spdy/3.1", "quic", "unknown"),
       "proxyType" to setOf("direct", "http", "socks"),
+      "routeMode" to GatewayRoute.entries.map { it.label }.toSet(),
+      "transportPhase" to setOf("queue", "connect", "proxy", "tls", "send", "headers"),
       "tlsVersion" to setOf("TLSv1.3", "TLSv1.2", "TLSv1.1", "TLSv1", "SSLv3", "unknown"),
       "outcome" to setOf("success", "failure", "canceled", "noop", "rollback", "retired"),
       "imageConsumer" to setOf("fresco", "glide", "svg-probe", "save-image"),
@@ -493,9 +495,12 @@ object DiagnosticJournal {
     )
   private val networkNumbers = setOf("surfaceGeneration", "generation", "previousGeneration", "elapsedMs", "queuedCount", "runningCount", "leaseCount", "cronetActiveCount", "status", "byteCount", "attempt", "cookieCount", "loginCookieCount", "storedLoginCookieCount", "cfClearanceCount", "storedCfClearanceCount", "cfClearanceDistinctCount", "storedCfClearanceDistinctCount", "cfClearancePartitionedCount", "cfClearanceUnpartitionedCount", "cookieRevision", "cookieIndex", "cookieEpoch", "requestCookieEpoch", "cookieWriteSequence")
   private val networkIntegers = setOf("connectTimeoutMs", "readTimeoutMs", "writeTimeoutMs", "callTimeoutMs",
-    "transportActiveCount", "gatewayBudgetMs", "addressCount") +
+    "transportActiveCount", "gatewayBudgetMs", "addressCount", "transportQueueMs", "tcpConnectMs",
+    "proxyHandshakeMs", "tlsHandshakeMs", "transportSendMs", "responseWaitMs", "dialRounds",
+    "transportConnectionId", "connectionRequestIndex", "streamsAtSubmit",
+    "tcpRttStartUs", "tcpRttEndUs", "tcpRetransmits", "tcpUnacked") +
     GatewayStage.entries.map { it.field }
-  private val networkBooleans = setOf("mayHaveSent", "connectionReused", "localGateway502", "hasDiscoursePresent", "hasLoginCookie", "loginCookieChanged", "cookieBarrierBlocked",
+  private val networkBooleans = setOf("mayHaveSent", "connectionReused", "proxyLoopback", "localGateway502", "hasDiscoursePresent", "hasLoginCookie", "loginCookieChanged", "cookieBarrierBlocked",
     "hasCfClearance", "hasStoredCfClearance", "isCfClearanceCurrent", "isLoginCookieCurrent", "didCfClearanceChange")
   private val networkStringPatterns by lazy {
     val identity = Regex("[0-9a-f]{1,8}")

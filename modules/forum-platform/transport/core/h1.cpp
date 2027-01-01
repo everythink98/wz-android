@@ -100,6 +100,7 @@ class H1 final : public Protocol {
         if (!t.stream->headers(static_cast<int>(status), std::move(fields))) {
             return complete("H1_HEADERS_REJECTED");
         }
+        ++responseProgress;
         // Stop at the head first, then coalesce small chunks in one body callback.
         parser.eager(true);
     }
@@ -154,7 +155,7 @@ public:
                 return {};
             }
             t.head->consume(count);
-            return {{wire.data(), count}, t.stream};
+            return {{wire.data(), count}, t.stream, t.head->is_header_done()};
         }
         if (t.remaining == unknownLength) {
             // Leave room for the hex length, two CRLFs and a single bounded chunk.
@@ -219,6 +220,7 @@ public:
                 if (delivered && !t.stream->body({decoded.data(), delivered})) {
                     return complete("H1_BODY_REJECTED");
                 }
+                if (delivered) ++responseProgress;
                 if (ec == http::error::need_more) break;
                 if (!consumed) return complete("H1_PARSE");
                 if (readingHead && parser.is_header_done()) {

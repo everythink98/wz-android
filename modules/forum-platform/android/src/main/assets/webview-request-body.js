@@ -278,36 +278,66 @@
   // one-time reference. Neither fields nor the reference reach the wrong URL.
   const clean = location.href.replace(/[?&]__wz_form=[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?=#|$)/, '');
   if (clean !== location.href) history.replaceState(history.state, '', clean);
+  if (!window.navigation) return;
   const {submit} = HTMLFormElement.prototype;
-  // Only the browser knows whether submit was cancelled. Its POST navigation
-  // also carries the final entry list for clicks, requestSubmit() and submit().
-  // Without a source element we cannot exclude credential forms safely.
+  const frameFor = (form, button) => button?.getAttribute('formtarget') ??
+    form.getAttribute('target') ?? document.querySelector('base[target]')?.target;
+  function ordinaryPost(form, button) {
+    if (!(form instanceof HTMLFormElement) || !form.isConnected || button?.type === 'image') return false;
+    const attr = name => button?.getAttribute('form' + name) ?? form.getAttribute(name);
+    return attr('method')?.toLowerCase() === 'post' &&
+      (attr('enctype') || 'application/x-www-form-urlencoded').toLowerCase() === 'application/x-www-form-urlencoded' &&
+      (form.acceptCharset || 'utf-8').toLowerCase() === 'utf-8' &&
+      !Array.from(form.elements).some(control =>
+        control.matches('input[type=file],input[type=password],[autocomplete~="one-time-code" i]'));
+  }
+
+  // WebView can build NavigateEvent.formData a second time without the
+  // submitter. Keep the browser's first entry list after submit dispatch.
+  // Page reads during submit are unrelated. Holding the list by reference
+  // preserves edits made by formdata listeners without firing them again.
+  const submissions = new WeakMap();
+  window.addEventListener('submit', event => {
+    if (!event.isTrusted) return;
+    if (event.submitter?.name) submissions.set(event.target, {submit: event});
+    else submissions.delete(event.target);
+  }, true);
+  window.addEventListener('formdata', event => {
+    const form = event.target;
+    const entry = submissions.get(form);
+    if (!entry || entry.data || !event.isTrusted || entry.submit.eventPhase !== Event.NONE) return;
+    const button = entry.submit.submitter;
+    if (entry.submit.defaultPrevented || !ordinaryPost(form, button) ||
+      (frameFor(form, button) || '_self').toLowerCase() !== '_self') return submissions.delete(form);
+    entry.data = event.formData;
+  }, true);
+
   let pendingForm;
   const replaced = handoff => handoff.next?.defaultPrevented === false;
-  window.navigation?.addEventListener('navigate', async event => {
-    if (!event.isTrusted || event.defaultPrevented || event.destination.sameDocument || event.downloadRequest != null) return;
+  window.navigation.addEventListener('navigate', async event => {
+    if (!event.isTrusted) return;
     const source = event.sourceElement;
     const form = source instanceof HTMLFormElement ? source : source?.form;
     const button = source === form ? null : source;
-    const attr = name => button?.getAttribute('form' + name) ?? form.getAttribute(name);
-    const frame = form instanceof HTMLFormElement && (attr('target') ?? document.querySelector('base[target]')?.target);
+    const entry = submissions.get(form);
+    submissions.delete(form);
+    if (event.defaultPrevented || event.destination.sameDocument || event.downloadRequest != null) return;
+    const frame = form instanceof HTMLFormElement && frameFor(form, button);
     // A browser-handled navigation can replace an outstanding handoff too.
     // Read defaultPrevented at acknowledgement, after later page listeners have run.
     const sameWindow = !frame || /^_(self|top|parent)$/i.test(frame) || frame === window.name;
     if (sameWindow && pendingForm && !replaced(pendingForm)) pendingForm.next = event;
     if (frame && frame.toLowerCase() !== '_self') return;
     if (!event.canIntercept || !event.cancelable || !event.formData) return;
-    if (!(form instanceof HTMLFormElement) || !form.isConnected || button?.type === 'image' ||
-      Array.from(form.elements).some(control =>
-        control.matches('input[type=file],input[type=password],[autocomplete~="one-time-code" i]'))) return;
-    if (attr('method')?.toLowerCase() !== 'post' ||
-      (attr('enctype') || 'application/x-www-form-urlencoded').toLowerCase() !== 'application/x-www-form-urlencoded' ||
-      (form.acceptCharset || 'utf-8').toLowerCase() !== 'utf-8') return;
+    if (!ordinaryPost(form, button)) return;
     const url = target('POST', event.destination.url);
     if (!url || url.origin !== location.origin || url.searchParams.has('__wz_form') || workerOwnsBody(url)) return;
+    const submitted = entry && entry.submit.submitter === button ? entry.data : null;
+    // Never guess a button's position or add back a field removed by the page.
+    if (button?.name && !submitted) return;
     const fields = new URLSearchParams();
     const crlf = value => value.replace(/\r\n?|\n/g, '\r\n');
-    for (const [name, value] of event.formData) {
+    for (const [name, value] of submitted || event.formData) {
       if (typeof value !== 'string') return;
       fields.append(crlf(name), crlf(value));
     }

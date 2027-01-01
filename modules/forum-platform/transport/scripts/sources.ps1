@@ -15,7 +15,7 @@ $dependencies = @(
         Repo = 'google/boringssl'
         Commit = 'ea9f3a34c3977144c45d272be81842fd891a0bdb'
         Digest = '89B2409BB0EAE97189CAF793B25BDFB051A5AA52990CE80E476EE9F1A16115F7'
-        PatchedDigest = '7B8922EC27CA085DA7F32EB10475DA084E5BD35D0CEBDE043BAE67B08E7BB64E'
+        PatchedDigest = 'AD6FC4E5077F7606D58A556656DAD425D284269864659BD7F77AF800BB9A8864'
     }
     @{
         Directory = 'ngsrc'
@@ -117,7 +117,7 @@ foreach ($dependency in $dependencies) {
 if ($BuildRoot) {
     # Keep the verified upstream cache immutable. Both ABIs use this same copy.
     Write-Host "Preparing and checking the patched BoringSSL build tree"
-    $patch = Join-Path $PSScriptRoot 'boringssl-signature-grease.patch'
+    $patch = Join-Path $PSScriptRoot 'boringssl-clienthello.patch'
     $expected = ($dependencies | Where-Object Directory -eq 'bsrc').PatchedDigest
     $build = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($BuildRoot)
     $patched = Join-Path $build 'bsrc'

@@ -1,0 +1,80 @@
+diff --git a/include/openssl/ssl.h b/include/openssl/ssl.h
+--- a/include/openssl/ssl.h
++++ b/include/openssl/ssl.h
+@@ -5680,2 +5680,12 @@
+ OPENSSL_EXPORT void SSL_CTX_set_grease_enabled(SSL_CTX *ctx, int enabled);
++
++// Only suppress the signature_algorithms slot. Leave other GREASE policies unchanged.
++OPENSSL_EXPORT void SSL_CTX_set_suppress_signature_grease(SSL_CTX *ctx,
++                                                        int suppress);
++
++// SSL_CTX_set_client_hello_padding configures optional RFC 7685 padding on
++// initial, non-PSK TLS handshakes. The callback maps the unpadded handshake
++// length (including its header) to a padding body length, or zero to decline.
++OPENSSL_EXPORT void SSL_CTX_set_client_hello_padding(SSL_CTX *ctx,
++                                                     size_t (*padding)(size_t));
+
+diff --git a/ssl/extensions.cc b/ssl/extensions.cc
+--- a/ssl/extensions.cc
++++ b/ssl/extensions.cc
+@@ -1032,2 +1032,3 @@
+   if (hs->ssl->ctx->grease_enabled &&
++      !hs->ssl->ctx->suppress_signature_grease &&
+       !CBB_add_u16(&sigalgs_cbb,
+@@ -4499,2 +4500,4 @@
+   SSLImpl *const ssl = hs->ssl;
++  // Include the handshake header and the two-byte extension vector length.
++  const size_t prefix_len = SSL3_HM_HEADER_LENGTH + CBB_len(out) + 2;
+   CBB extensions;
+@@ -4547,9 +4550,15 @@
+
+-  // The final extension must be non-empty. WebSphere Application Server 7.0 is
+-  // intolerant to the last extension being zero-length. See
+-  // https://crbug.com/363583.
+   bool offering_psk = should_offer_psk(hs, type);
+-  if (!offering_psk && last_was_empty && !SSL_is_dtls(ssl) &&
+-      !SSL_is_quic(ssl) && !ssl->s3->used_hello_retry_request) {
+-    if (!add_padding_extension(&extensions, TLSEXT_TYPE_padding, 1)) {
++  if (!offering_psk && !SSL_is_dtls(ssl) && !SSL_is_quic(ssl) &&
++      !ssl->s3->used_hello_retry_request) {
++    size_t padding_len = 0;
++    if (ssl->ctx->client_hello_padding != nullptr) {
++      padding_len = ssl->ctx->client_hello_padding(prefix_len + CBB_len(&extensions));
++    }
++    // The final extension must be non-empty. See https://crbug.com/363583.
++    if (padding_len == 0 && last_was_empty) {
++      padding_len = 1;
++    }
++    if (padding_len != 0 &&
++        !add_padding_extension(&extensions, TLSEXT_TYPE_padding, padding_len)) {
+       return false;
+diff --git a/ssl/internal.h b/ssl/internal.h
+--- a/ssl/internal.h
++++ b/ssl/internal.h
+@@ -4148,2 +4148,4 @@
+
++  size_t (*client_hello_padding)(size_t) = nullptr;
++
+   // legacy_ocsp_callback implements an OCSP-related callback for OpenSSL
+@@ -4190,2 +4192,3 @@
+   bool grease_enabled : 1;
++  bool suppress_signature_grease : 1;
+
+diff --git a/ssl/ssl_lib.cc b/ssl/ssl_lib.cc
+--- a/ssl/ssl_lib.cc
++++ b/ssl/ssl_lib.cc
+@@ -371,2 +371,3 @@
+       grease_enabled(false),
++      suppress_signature_grease(false),
+       permute_extensions(false),
+@@ -3311,2 +3312,10 @@
+
++void SSL_CTX_set_suppress_signature_grease(SSL_CTX *ctx, int suppress) {
++  FromOpaque(ctx)->suppress_signature_grease = !!suppress;
++}
++
++void SSL_CTX_set_client_hello_padding(SSL_CTX *ctx, size_t (*padding)(size_t)) {
++  FromOpaque(ctx)->client_hello_padding = padding;
++}
++
+ void SSL_CTX_set_permute_extensions(SSL_CTX *ctx, int enabled) {

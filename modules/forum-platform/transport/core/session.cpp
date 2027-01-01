@@ -38,13 +38,15 @@ struct Session {
     Bytes peer;
     std::unique_ptr<Protocol> http;
     std::string state;
-    bool used=false;
+    inline static std::atomic<int64_t> nextId{};
+    const int64_t id=++nextId;
+    int64_t uses=0;
     bool writeNeedsRead=false;
     bool readNeedsWrite=false;
 
     size_t capacity(size_t active) const {
         // A one-use ECH result belongs to the first exchange, even on HTTP/2.
-        if(ephemeral && used) return 0;
+        if(ephemeral && uses) return 0;
         const size_t limit=ephemeral || tls.protocol!="h2" ? 1 : maxStreamsPerConnection;
         return active<limit ? std::min(limit-active,http->capacity()) : 0;
     }
@@ -52,9 +54,10 @@ struct Session {
     int setupMs=0;
     Bytes outgoing;
     std::weak_ptr<Exchange> outgoingOwner;
+    bool endsHeaders=false;
     size_t sent=0;
 
-    void open(JNIEnv* env,jclass trust,const Plan& plan,int wake,const Work& owner,
+    void open(JNIEnv* env,jclass trust,const Plan& plan,int wake,Work& owner,
               const std::function<int()>& remaining) {
         const auto started=Clock::now();
         struct StalledHandshake {};
@@ -80,12 +83,14 @@ struct Session {
         auto connectTls=[&](const Bytes& list,bool initial=false,const Bytes* defer=nullptr){
             firstDeadline=Clock::time_point::max();
             remaining();
+            if(owner.timing) owner.timing->enter(Phase::connect);
             const auto connected=plan.proxy
                 ? dial(plan.addresses,plan.proxy->port,wake,remaining)
                 : dial(plan.addresses,plan.port,wake,remaining,defer,update);
             net.reset(connected.fd);
             if(plan.proxy){
                 // The plan contains only proxy addresses. Do not resolve or dial the origin.
+                if(owner.timing) owner.timing->enter(Phase::proxy);
                 establishProxy(*plan.proxy,net.fd,plan.host,plan.port,wait);
             } else {
                 if(initial) firstAddress=connected.address;
@@ -96,6 +101,7 @@ struct Session {
             // single fresh socket within the original deadline, before HTTP.
             // A queued call can shorten the poll, but it does not own this handshake.
             if(initial && !plan.proxy && owner.until-Clock::now()>=6s) firstDeadline=Clock::now()+3500ms;
+            if(owner.timing) owner.timing->enter(Phase::tls);
             tls=handshake(env,trust,net.fd,plan.host,list,plan.capabilities,wait);
         };
         bool unsupported=false;
@@ -126,6 +132,7 @@ struct Session {
         if(!tls.ssl) throw std::runtime_error("TLS_HANDSHAKE");
         http=tls.protocol=="h2"?makeH2(tls.peerSettings()):makeH1();
         setupMs=int(std::chrono::ceil<std::chrono::milliseconds>(Clock::now()-started).count());
+        if(owner.timing) owner.timing->enter(Phase::queue);
         remaining();
     }
 
@@ -139,6 +146,7 @@ struct Session {
                 if(next.bytes.size()>(1u<<20)) throw std::runtime_error("FRAME_SIZE");
                 outgoing.assign(next.bytes.begin(),next.bytes.end());
                 outgoingOwner=std::move(next.owner);
+                endsHeaders=next.endsHeaders;
                 sent=0;
             }
             // Retain the exact buffer and length across SSL_ERROR_WANT_*.
@@ -149,6 +157,7 @@ struct Session {
                 sent+=size_t(ret);
                 if(auto owner=outgoingOwner.lock()){
                     owner->writePending=writing();
+                    if(endsHeaders && !owner->writePending) owner->headersWritten=true;
                     owner->writeProgress();
                 }
                 progress=true;
@@ -222,17 +231,24 @@ bool Plan::matchesHint(const Plan& partial) const {
     return known.sameRoute(partial);
 }
 
-int Worker::idleRemainingMs() const {
-    if(!idleSince) return int(idleLimit.count());
+// Read by the I/O owner or under gate. Expiration governs new streams only.
+int Worker::reuseRemainingMs() const {
+    if(!lastPeerAt) return int(idleLimit.count());
     const auto now=bootTime();
-    if(!now || *now<*idleSince || *now-*idleSince>=idleLimit) return 0;
-    return int(std::chrono::ceil<std::chrono::milliseconds>(idleLimit-(*now-*idleSince)).count());
+    if(!now || *now<*lastPeerAt || *now-*lastPeerAt>=idleLimit) return 0;
+    return int(std::chrono::ceil<std::chrono::milliseconds>(idleLimit-(*now-*lastPeerAt)).count());
+}
+
+void Worker::peerProgress() {
+    std::lock_guard hold(gate);
+    lastPeerAt=bootTime();
+    if(!lastPeerAt) accepting=false;
 }
 
 int Worker::idleSetupMs(const Plan& expected) {
     std::lock_guard hold(gate);
     return !population && accepting && !stopping && availableMs && plan.matchesHint(expected) &&
-        idleRemainingMs() ? availableMs : 0;
+        reuseRemainingMs() ? availableMs : 0;
 }
 
 void Work::beginResolution(Plan& plan) {
@@ -268,10 +284,10 @@ bool Worker::post(const Task& job, const Plan* expected) {
     // during the first handshake. Engine::submit can then use another matching worker.
     if(!accepting || stopping || population>=streamLimit) return false;
     if(expected && !plan.sameRoute(*expected)) return false;
-    // A new request can wake the worker before its idle poll times out.
-    if(!population && !idleRemainingMs()){
-        accepting=false;
-        signal();
+    // A delayed poll or an unfinished stream must not lend an old socket
+    // to another request. A live sibling can still make progress.
+    if(!reuseRemainingMs()){
+        if(!population){ accepting=false; signal(); }
         return false;
     }
     availableMs=0;
@@ -314,8 +330,10 @@ void Worker::release(const Task& job,const std::string& error) {
         // A caller observing terminal can unregister and submit on another route.
         // Return the slot after closing both pipes, before publishing completion.
         if(--population==0){
-            idleSince=bootTime();
-            if(!idleSince || plan.fresh) accepting=false;
+            // Workers without a connection (e.g. a failed dial) also need a
+            // finite lifetime. Pipe drain and cancellation never refresh a peer.
+            if(!lastPeerAt) lastPeerAt=bootTime();
+            if(!lastPeerAt || plan.fresh) accepting=false;
         }
     }
     {
@@ -353,9 +371,13 @@ void Worker::process(JNIEnv* env) {
         conn.reset();
         std::lock_guard hold(gate);
         availableMs=0;
+        lastPeerAt.reset();
+        // Nothing remains to reuse or finish after an idle peer disconnects.
+        if(!population) accepting=false;
         streamLimit=maxStreamsPerConnection;
     };
     auto discard=[&](const std::string& why){
+        for(auto& task:active) if(task->timing) task->timing->stop(true);
         resetConnection();
         for(auto& task:active) if(!task->complete) task->finish(why);
     };
@@ -381,6 +403,7 @@ void Worker::process(JNIEnv* env) {
             try{waitMs=std::min(waitMs,job->remaining());}
             catch(const std::runtime_error& e){abort=e.what();}
             if(!abort.empty() || (job->complete && (!job->buffered() || !job->failure.empty()))){
+                if(job->timing) job->timing->stop(conn!=nullptr);
                 if(conn && !job->complete) {
                     if(conn->tls.protocol=="h2") {
                         conn->http->cancel(job,abort=="TIMEOUT" ? CancelReason::timeout : CancelReason::caller);
@@ -401,12 +424,12 @@ void Worker::process(JNIEnv* env) {
         // After EOF a completed body may still own a blocked pipe. It cannot
         // share a new protocol session. Hand off only calls still in the queue.
         if(!conn && !active.empty()) distribute(0);
-        if(conn && active.empty() && (conn->http->draining() || (conn->used && conn->ephemeral)))
+        if(conn && active.empty() && (conn->http->draining() || (conn->uses && conn->ephemeral)))
             resetConnection();
         if(active.empty() && waiting.empty()){
             std::lock_guard hold(gate);
             if(!inbound.empty()) continue;
-            waitMs=idleRemainingMs();
+            waitMs=reuseRemainingMs();
             if(!accepting || !waitMs){accepting=false;break;}
         }
 
@@ -419,6 +442,7 @@ void Worker::process(JNIEnv* env) {
                     return pendingWait(first->remaining(),true);
                 });
                 conn=std::move(next);
+                peerProgress();
             }catch(const std::exception& e){
                 waiting.pop_front(); release(first,e.what());
             }
@@ -431,14 +455,18 @@ void Worker::process(JNIEnv* env) {
         if(conn){
             try {
                 // Process idle peer shutdown (including GOAWAY) before reusing.
-                if(conn->used && active.empty() && !waiting.empty()){
+                if(conn->uses && active.empty() && !waiting.empty()){
                     auto r=conn->input();
                     if(r==Session::Input::closed || conn->http->draining()){
                         resetConnection();continue;
                     }
                 }
+                // Admission can precede suspend. Recheck before the protocol
+                // owns a queued request, preserving its original deadline.
+                const bool expired=conn->uses && !waiting.empty() && !reuseRemainingMs();
+                if(expired && active.empty()){ resetConnection(); continue; }
                 auto& http=*conn->http;
-                auto slots=conn->capacity(active.size());
+                auto slots=expired ? 0 : conn->capacity(active.size());
                 distribute(slots);
                 while(!waiting.empty() && slots){
                     auto job=waiting.front();
@@ -446,13 +474,14 @@ void Worker::process(JNIEnv* env) {
                     catch(const std::runtime_error& e){waiting.pop_front();release(job,e.what());continue;}
                     job->protocol=conn->tls.protocol;
                     job->ech=conn->state;
-                    job->reused=conn->used;
-                    if(!conn->used) job->verifiedPeer=std::move(conn->peer);
+                    job->reused=conn->uses!=0;
+                    if(!conn->uses) job->verifiedPeer=std::move(conn->peer);
+                    if(job->timing) job->timing->submit(conn->net.fd,conn->id,conn->uses+1,active.size());
                     active.push_back(job);
                     waiting.pop_front();
                     http.submit(job);
                     --slots;
-                    conn->used=true;
+                    ++conn->uses;
                     progressed=true;
                 }
                 http.pump();
@@ -463,8 +492,10 @@ void Worker::process(JNIEnv* env) {
                     for(const auto& job:active) if(!job->complete && job->buffered()>=128*1024) canRead=false;
                 }
                 if(canRead){
+                    const auto before=http.responses();
                     auto read=conn->input();
                     if(read==Session::Input::closed){discard("PEER_EOF"); continue;}
+                    if(http.responses()!=before) peerProgress();
                     if(read==Session::Input::progress) progressed=true;
                 }
             } catch(const std::exception& e) {

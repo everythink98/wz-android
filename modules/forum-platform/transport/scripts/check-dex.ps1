@@ -18,7 +18,7 @@ $required = @(
     'Transport.createEngine()J', 'Transport.closeEngine(J)V', 'Transport.stopCall(JJ)V',
     'Transport.idleSetup(JLjava/lang/String;I[[B[BLjava/lang/String;I)I',
     'Transport.finishAddresses(JJ[[B)V',
-    'Transport.runExchange(JJLjava/lang/String;I[[B[BLjava/lang/String;ILjava/lang/String;Ljava/lang/String;[Ljava/lang/String;JIIZZIILcom/yuetan/net/Transport$Call;)Ljava/lang/String;',
+    'Transport.runExchange(JJLjava/lang/String;I[[B[BLjava/lang/String;ILjava/lang/String;Ljava/lang/String;[Ljava/lang/String;JIIZZIILcom/yuetan/net/Transport$Call;[J)Ljava/lang/String;',
     'Transport$Call.connected(I[Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Z[B)V',
     'Transport$Call.beginExchange()Z', 'PlatformTrust.verify([[BLjava/lang/String;Ljava/lang/String;[B[B)Z'
 )

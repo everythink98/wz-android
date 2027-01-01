@@ -18,9 +18,8 @@ internal fun afterWebViewStartup(ready: CompletableFuture<Unit>, main: Executor,
   ready.thenRunAsync({ begin() }, main)
 
 internal class WebViewCapabilityCache(private val storage: SharedPreferences, provider: String) {
-  // Unversioned entries predate signature GREASE detection. Even a value that
-  // still fits the mask must be remeasured before it can be reused.
-  private val key = "v2/$provider"
+  // Earlier records did not distinguish absent padding from an oversized hello.
+  private val key = "v4/$provider"
 
   fun read(): Int {
     val entry = storage.all
@@ -61,15 +60,13 @@ internal object YuetanWebView : Application.ActivityLifecycleCallbacks {
   override fun onActivityResumed(activity: Activity) {
     // Android restarts a process that has loaded a replaced WebView provider.
     // Only a missing or inconclusive observation needs another attempt here.
-    if (observed != WebViewCapabilities.UNKNOWN) return
+    if (WebViewCapabilities.isKnown(observed)) return
     current?.close()
     current = Measurement(activity)
   }
 
   private class Measurement(val owner: Activity) {
     private var running: WebViewCapabilities? = null
-    private val readings = IntArray(3)
-    private var count = 0
     private val pending = afterWebViewStartup(startForumWebView(owner), main) {
       if (current === this && !owner.isFinishing && !owner.isDestroyed) begin()
     }
@@ -84,29 +81,18 @@ internal object YuetanWebView : Application.ActivityLifecycleCallbacks {
         cache to cache.read()
       }, worker).whenCompleteAsync({ cached, _ ->
         if (current !== this || owner.isFinishing || owner.isDestroyed) return@whenCompleteAsync
-        observed = cached?.second ?: WebViewCapabilities.UNKNOWN
-        if (cached == null || observed != WebViewCapabilities.UNKNOWN) {
+        if (cached == null || WebViewCapabilities.isKnown(cached.second)) {
+          observed = cached?.second ?: WebViewCapabilities.UNKNOWN
           current = null
         } else {
-          sample { options ->
+          running = WebViewCapabilities.observe(owner, worker) { options ->
+            if (current !== this) return@observe
+            current = null
             observed = options
             cached.first.save(options)
           }
         }
       }, main)
-    }
-
-    private fun sample(publish: (Int) -> Unit) {
-      running = WebViewCapabilities.observe(owner, worker) { value ->
-        if (current !== this) return@observe
-        readings[count++] = value
-        if (count < readings.size && value != WebViewCapabilities.UNKNOWN) {
-          sample(publish)
-        } else {
-          current = null
-          if (count == readings.size) publish(WebViewCapabilities.consensus(readings[0], readings[1], readings[2]))
-        }
-      }
     }
 
     fun close() {

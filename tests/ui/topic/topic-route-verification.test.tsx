@@ -49,7 +49,6 @@ import { createTestTopic, testForumUser } from '../../helpers/topicFixtures';
 import { privateConversationMessage } from '../../helpers/notificationFixtures';
 import { acceptSubmission, nonEmptyRichSnapshot } from './replySnapshot';
 
-let mockStallHiddenRead = false;
 const mockTopicScreenMount = jest.fn();
 const mockVerificationInjectJavaScript = jest.fn();
 let mockTopicScreenProps: ComponentProps<typeof TopicScreen> | undefined;
@@ -102,7 +101,7 @@ jest.mock('react-native-webview', () =>
       onError?: (event: { nativeEvent: { description: string } }) => void;
       source?: { uri?: string };
     }) => {
-      if (!mockStallHiddenRead && /\/t\/42(?:\/\d+)?\.json/.test(props.source?.uri ?? ''))
+      if (/\/t\/42(?:\/\d+)?\.json/.test(props.source?.uri ?? ''))
         props.onError?.({ nativeEvent: { description: 'Fixture hidden browser unavailable' } });
     },
     testID: 'verification-webview'
@@ -2044,6 +2043,7 @@ it('[TOPIC-01, TOPIC-03] rejects same-topic jumps outside the active visit and k
 });
 
 it('retains the real route detail transport when the app backgrounds and displays its original result on return', async () => {
+  jest.useFakeTimers();
   const response = Promise.withResolvers<Response>();
   let signal: AbortSignal | undefined;
   const transport = jest.fn(async (_url: string, init?: RequestInit) => {
@@ -2056,8 +2056,11 @@ it('retains the real route detail transport when the app backgrounds and display
     allowed: false,
     reason: 'object-forbidden'
   });
+  await act(async () => jest.advanceTimersByTimeAsync(8_800));
   await view.rerender(<Harness active={false} />);
+  await act(async () => jest.advanceTimersByTimeAsync(6_500));
   expect(signal?.aborted).toBe(false);
+  expect(view.queryByTestId('verification-webview')).toBeNull();
   await act(async () => response.resolve(jsonTextResponse(body)));
   await view.rerender(<Harness />);
   await waitFor(() => expect(view.getByText('Recovered topic')).toBeTruthy());
@@ -2117,9 +2120,8 @@ it('presents backgrounded route target verification once on return and resumes t
   expect(targets).toHaveBeenCalledTimes(2);
 });
 
-it('settles a backgrounded route at the original direct and hidden-browser deadlines without restarting on return', async () => {
+it('ends a stalled background topic read at the route deadline without reopening it on return', async () => {
   jest.useFakeTimers();
-  mockStallHiddenRead = true;
   let mounted: Awaited<ReturnType<typeof mount>> | undefined;
   let signal: AbortSignal | undefined;
   const transport = jest.fn(async (_url: string, init?: RequestInit) => {
@@ -2134,30 +2136,25 @@ it('settles a backgrounded route at the original direct and hidden-browser deadl
     await view.rerender(<Harness active={false} />);
     expect(signal?.aborted).toBe(false);
 
-    // The production direct transport gets 8 s; its real WebView fallback then gets 15 s.
-    await act(async () => jest.advanceTimersByTimeAsync(3_999));
+    await act(async () => jest.advanceTimersByTimeAsync(25_999));
     expect(signal?.aborted).toBe(false);
     expect(view.queryByTestId('verification-webview')).toBeNull();
-    await act(async () => jest.advanceTimersByTimeAsync(1));
-    expect(signal?.aborted).toBe(true);
-    expect(view.getByTestId('verification-webview')).toBeTruthy();
-    await act(async () => jest.advanceTimersByTimeAsync(14_999));
     expect(view.queryByText('topic-error', { includeHiddenElements: true })).toBeNull();
     await act(async () => jest.advanceTimersByTimeAsync(1));
-    expect(
-      view.getByLabelText('linux.do 页面读取超时', { includeHiddenElements: true }).props.accessibilityState
-    ).toEqual({
-      busy: false
-    });
+    expect(signal?.aborted).toBe(true);
+    await waitFor(() =>
+      expect(view.getByLabelText(/请求超时/, { includeHiddenElements: true }).props.accessibilityState).toEqual({
+        busy: false
+      })
+    );
 
     await view.rerender(<Harness />);
     await act(async () => jest.advanceTimersByTimeAsync(1_000));
-    expect(view.getByLabelText('linux.do 页面读取超时').props.accessibilityState).toEqual({ busy: false });
+    expect(view.getByLabelText(/请求超时/).props.accessibilityState).toEqual({ busy: false });
     expect(view.queryByTestId('verification-webview')).toBeNull();
     expect(transport).toHaveBeenCalledTimes(1);
   } finally {
     await mounted?.view.unmount();
-    mockStallHiddenRead = false;
     jest.useRealTimers();
   }
 });

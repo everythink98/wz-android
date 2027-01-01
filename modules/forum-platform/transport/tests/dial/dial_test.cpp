@@ -290,6 +290,21 @@ void delayedFamily() {
         CHECK(std::string_view(e.what()) == "CANCELED" && script.ms == 70);
     }
     completed();
+    // Neither an exhausted first batch nor an outstanding socket may
+    // move the caller's deadline to the arrival of the second batch.
+    for (bool blocked : {false, true}) {
+        script = {{{primary.front(),0,blocked ? never : 0,blocked ? success : refused}}};
+        script.deadline = 80;
+        script.wake = 81;
+        try {
+            yt::dial(primary, port, wakeFd, remaining, nullptr, update);
+            CHECK(false);
+        } catch (const std::runtime_error& e) {
+            CHECK(std::string_view(e.what()) == "TIMEOUT");
+            CHECK(script.ms == 80 && script.reads == 0);
+        }
+        completed();
+    }
     // The first successful address belongs to the later batch. A TLS
     // retry defers it without holding a pointer into a temporary vector.
     script = {{{primary.front(),0,20}}};

@@ -58,10 +58,16 @@ internal class GatewayProxy private constructor(
   }
 }
 
+internal enum class GatewayRoute(val label: String) {
+  SYSTEM("system"), APP_PROXY("app-proxy"), APP_RELAY("app-relay"), DOH("doh")
+}
+
+internal class GatewayUpstream(val route: GatewayRoute, val proxy: Proxy)
+
 // A DoH route already has validated origin addresses. Its local WebView relay
 // must never receive its own upstream request. An application proxy, in contrast,
 // owns DNS for the target. Do not silently choose DIRECT after proxy failure.
-internal fun GatewayPlan.upstream(url: HttpUrl, system: ProxySelector? = ProxySelector.getDefault()): Proxy {
+internal fun GatewayPlan.upstream(url: HttpUrl, system: ProxySelector? = ProxySelector.getDefault()): GatewayUpstream {
   check(url)
   fun systemProxy(): Proxy {
     val selected = if (system == null) Proxy.NO_PROXY else
@@ -73,16 +79,17 @@ internal fun GatewayPlan.upstream(url: HttpUrl, system: ProxySelector? = ProxySe
   return when (owner) {
     is RouteConnections.Blocked -> throw IOException("网络线路已阻断")
     is RouteConnections.Probe, is RouteConnections.NoAppOverride ->
-      if (owner.usesSystemRoute) systemProxy() else Proxy.NO_PROXY
+      if (owner.usesSystemRoute) GatewayUpstream(GatewayRoute.SYSTEM, systemProxy())
+      else GatewayUpstream(GatewayRoute.DOH, Proxy.NO_PROXY)
     is RouteConnections.LocalRelay -> when {
-      answer != null -> Proxy.NO_PROXY
+      answer != null -> GatewayUpstream(GatewayRoute.DOH, Proxy.NO_PROXY)
       // IP SAN validation and browser tunnels stay with their existing clients.
       !browser && !literal && owner.nativeProxy != null -> {
         try { normalizePublicTargetHost(url.host) }
         catch (_: IllegalArgumentException) { throw IOException("无效的代理目标") }
-        owner.nativeProxy.server
+        GatewayUpstream(GatewayRoute.APP_PROXY, owner.nativeProxy.server)
       }
-      else -> owner.proxy ?: throw IOException("应用代理未就绪")
+      else -> GatewayUpstream(GatewayRoute.APP_RELAY, owner.proxy ?: throw IOException("应用代理未就绪"))
     }
   }
 }

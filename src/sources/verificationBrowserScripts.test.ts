@@ -359,7 +359,7 @@ it('releases a stalled Request body on abort before any packet reaches the bridg
   }
 });
 
-function formPage({ sourceElement = true, deferAck = false } = {}) {
+function formPage({ sourceElement = true, deferAck = false, omitButton = false } = {}) {
   const dom = new JSDOM(
     '<form method="post" action="/send?x=1"><input name="a" value="one"><input name="a" value="two"><button name="action" value="save"></button></form>',
     { url: 'https://one.example/' }
@@ -369,8 +369,12 @@ function formPage({ sourceElement = true, deferAck = false } = {}) {
   const form = window.document.querySelector('form')!;
   const button = form.querySelector('button')!;
   const sent: string[] = [];
-  // jsdom provides the submit event and FormData, but does not navigate.
-  // Only an uncancelled browser submission proceeds to this second event.
+  // jsdom provides submit and FormData, but doesn't dispatch formdata or navigate.
+  function entries(target: HTMLFormElement, submitter?: HTMLButtonElement) {
+    const formData = new window.FormData(target, submitter);
+    target.dispatchEvent(Object.assign(new window.Event('formdata', { bubbles: true }), { formData }));
+    return formData;
+  }
   type Navigation = { destination: { url: string }; preventDefault(): void };
   const listeners: ((event: Navigation) => void)[] = [];
   const navigation = {
@@ -390,7 +394,7 @@ function formPage({ sourceElement = true, deferAck = false } = {}) {
       },
       destination: { url: url.href },
       sourceElement: sourceElement ? (submitter ?? target) : undefined,
-      formData: target.method === 'post' ? new window.FormData(target, submitter) : null
+      formData: target.method === 'post' ? entries(target, omitButton ? undefined : submitter) : null
     };
     for (const listener of listeners) listener(event);
     if (!event.defaultPrevented) sent.push(url.href);
@@ -416,9 +420,36 @@ function formPage({ sourceElement = true, deferAck = false } = {}) {
       if (!deferAck) queueMicrotask(() => bridge.onmessage?.({ data: id }));
     }
   };
+  // Model browser-generated submit/formdata events while preserving jsdom's
+  // real dispatch phase, cancellation and page listeners.
+  const view = {
+    WzRequestBody: bridge,
+    navigation,
+    name: window.name,
+    navigator: window.navigator,
+    addEventListener(type: string, listener: (event: Partial<SubmitEvent & FormDataEvent>) => void, capture: boolean) {
+      window.addEventListener(
+        type,
+        (event) =>
+          listener({
+            isTrusted: true,
+            target: event.target,
+            submitter: (event as SubmitEvent).submitter,
+            formData: (event as FormDataEvent).formData,
+            get eventPhase() {
+              return event.eventPhase;
+            },
+            get defaultPrevented() {
+              return event.defaultPrevented;
+            }
+          }),
+        capture
+      );
+    }
+  };
   const browser = {
-    window,
-    top: window,
+    window: view,
+    top: view,
     location: window.location,
     document: window.document,
     history: window.history,
@@ -441,16 +472,22 @@ function formPage({ sourceElement = true, deferAck = false } = {}) {
     allowedOrigins: [window.location.origin],
     allowWorkerUploads: true
   };
-  Object.assign(window, { WzRequestBody: bridge, navigation });
   runInNewContext(script, browser);
-  const submit = () =>
-    form.dispatchEvent(new window.SubmitEvent('submit', { submitter: button, bubbles: true, cancelable: true })) &&
-    navigate(form, button);
+  const submit = () => {
+    if (!form.dispatchEvent(new window.SubmitEvent('submit', { submitter: button, bubbles: true, cancelable: true })))
+      return false;
+    // WebView 138 constructs the actual POST entries first, then constructs
+    // NavigateEvent.formData again without the submitter.
+    entries(form, button);
+    return navigate(form, button);
+  };
   return {
     window,
     nativeSend,
     form,
     button,
+    entries,
+    navigate,
     submit,
     navigation,
     sent,
@@ -585,6 +622,52 @@ it('forwards same-window URL-encoded POSTs with the submitter and repeated field
   expect(sent[1]).toContain('/send?x=1&__wz_form=');
   expect(packets[1]).toBe('a=one&a=two');
   expect(form.action).toBe('https://one.example/send?x=1');
+});
+
+it('uses the actual POST entries when WebView omits a named button from the navigation', async () => {
+  const { form, button, submit, entries, packets, sent } = formPage({ omitButton: true });
+  const second = form.querySelectorAll('input')[1];
+  button.name = 'a';
+  button.value = 'one';
+  form.insertBefore(button, second);
+  form.addEventListener('submit', () => {
+    entries(form); // A page read during submit is not the browser's POST.
+    second.value = 'changed';
+  });
+  let count = 0;
+  form.addEventListener('formdata', (event) => {
+    (event as FormDataEvent).formData.append('sequence', String(++count));
+  });
+  expect(submit()).toBe(false);
+  await vi.waitFor(() => expect(sent).toHaveLength(1));
+  expect(sent[0]).toContain('/send?x=1&__wz_form=');
+  expect(packets).toEqual(['a=one&a=one&a=changed&sequence=2']);
+  expect(count).toBe(3);
+});
+
+it('respects page edits to the submitted fields and never adds back a removed button', async () => {
+  const { form, button, submit, packets, sent } = formPage({ omitButton: true });
+  form.addEventListener('formdata', (event) => {
+    const data = (event as FormDataEvent).formData;
+    if (data.has(button.name)) {
+      data.delete(button.name);
+      data.append('intent', 'confirm');
+    }
+  });
+  expect(submit()).toBe(false);
+  await vi.waitFor(() => expect(sent).toHaveLength(1));
+  expect(packets).toEqual(['a=one&a=two&intent=confirm']);
+});
+
+it('keeps disabled buttons out and never reuses a past entry list for an unmatched navigation', async () => {
+  const { form, button, submit, navigate, packets, sent } = formPage({ omitButton: true });
+  button.disabled = true;
+  expect(submit()).toBe(false);
+  await vi.waitFor(() => expect(sent).toHaveLength(1));
+  button.disabled = false;
+  expect(navigate(form, button)).toBe(true);
+  expect(sent[1]).toBe('https://one.example/send?x=1');
+  expect(packets).toEqual(['a=one&a=two']);
 });
 
 it('leaves canceled, credential, other-window and foreign form submissions alone', () => {

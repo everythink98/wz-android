@@ -111,10 +111,16 @@ struct Pair {
     void pump() {
         for (unsigned i = 0; i < 1024; ++i) {
             client->pump();
-            auto data = client->output().bytes;
+            auto output = client->output();
+            auto data = output.bytes;
             if (!data.empty()) {
                 CHECK(nghttp2_session_mem_recv2(server, data.data(), data.size()) ==
                       static_cast<nghttp2_ssize>(data.size()));
+                if (output.endsHeaders) {
+                    auto owner = output.owner.lock();
+                    CHECK(owner != nullptr);
+                    owner->headersWritten = true;
+                }
             }
             const uint8_t* bytes = nullptr;
             const auto n = nghttp2_session_mem_send2(server, &bytes);
@@ -210,16 +216,17 @@ void timeoutWithoutResponseStopsReuse() {
     pair.reply(5);
     pair.pump();
     CHECK(sibling->success() && pair.streams.at(3).reset && pair.streams.size() == 3);
+    CHECK(pair.client->draining() && pair.client->capacity() == 0);
 }
 
-void timeoutWithPeerProgressPreservesReuse() {
+void peerProgressPreservesReuse(CancelReason reason) {
     Pair pair;
     auto slow = pair.submit(-1), responding = pair.submit(-1);
     pair.pump();
     pair.reply(3);
     pair.pump();
     CHECK(responding->success());
-    pair.client->cancel(slow, CancelReason::timeout);
+    pair.client->cancel(slow, reason);
     CHECK(!pair.client->draining());
     auto next = pair.submit(-1);
     pair.pump();
@@ -228,17 +235,68 @@ void timeoutWithPeerProgressPreservesReuse() {
     CHECK(next->success() && pair.streams.at(1).reset && pair.streams.size() == 3);
 }
 
+void canceledReadNeedsConfirmation() {
+    Pair pair;
+    auto silent = pair.submit(-1), sibling = pair.submit(-1);
+    pair.pump();
+    pair.client->cancel(silent);
+    CHECK(!pair.client->draining() && pair.client->capacity() == 0);
+    pair.pump();
+    pair.reply(3);
+    pair.pump();
+    CHECK(sibling->success() && pair.streams.at(1).reset && pair.client->capacity() > 0);
+    auto next = pair.submit(-1);
+    pair.pump();
+    pair.reply(5);
+    pair.pump();
+    CHECK(next->success() && pair.streams.size() == 3);
+}
+
 void localStallsDoNotRetireTheConnection() {
     Pair pair;
     auto canceled = pair.submit(-1);
+    pair.client->cancel(canceled); // before handing request headers to TLS
     auto deferred = pair.submit();
     pair.pump();
-    pair.client->cancel(canceled);
     pair.client->cancel(deferred, CancelReason::timeout);
     CHECK(!pair.client->draining());
     auto queued = pair.submit(-1);
     pair.client->cancel(queued, CancelReason::timeout);
     CHECK(!pair.client->draining() && queued->sent == 0);
+}
+
+void interruptedHeaderBlock(CancelReason reason) {
+    Pair pair;
+    auto sibling=pair.submit(-1);
+    pair.pump();
+    auto large=std::make_shared<Upload>(-1);
+    large->requestHeaders.emplace_back("x-large",std::string(32000,'~'));
+    pair.client->submit(large);
+    auto send=[&](std::span<const uint8_t> part) {
+        CHECK(nghttp2_session_mem_recv2(pair.server,part.data(),part.size())==
+              static_cast<nghttp2_ssize>(part.size()));
+    };
+    auto header=pair.client->output();
+    CHECK(header.bytes.size()>9 && header.bytes[3]==NGHTTP2_HEADERS && !header.endsHeaders);
+    send(header.bytes);
+    auto continuation=pair.client->output();
+    CHECK(continuation.bytes.size()>9 && continuation.bytes[3]==NGHTTP2_CONTINUATION);
+    send(continuation.bytes.first(1));
+    large->writePending=true;
+    pair.client->cancel(large,reason);
+    send(continuation.bytes.subspan(1));
+    // Finish the current header block before any RST or sibling control frame.
+    while(!continuation.endsHeaders) {
+        continuation=pair.client->output();
+        CHECK(continuation.bytes.size()>9 && continuation.bytes[3]==NGHTTP2_CONTINUATION);
+        send(continuation.bytes);
+    }
+    pair.reply(1);
+    pair.pump();
+    CHECK(sibling->success() && sibling->sent==1 && large->sent==1);
+    CHECK(pair.streams.size()==2 && pair.streams.at(3).reset);
+    CHECK(pair.streams.at(3).headers.back()==large->requestHeaders.front());
+    CHECK(pair.streams.at(1).headers.size()==4);
 }
 } // namespace
 
@@ -248,6 +306,11 @@ int main() {
     earlyResponse();
     fixedAndAbsentBody();
     timeoutWithoutResponseStopsReuse();
-    timeoutWithPeerProgressPreservesReuse();
+    peerProgressPreservesReuse(CancelReason::timeout);
+    peerProgressPreservesReuse(CancelReason::caller);
+    canceledReadNeedsConfirmation();
     localStallsDoNotRetireTheConnection();
+    interruptedHeaderBlock(CancelReason::caller);
+    interruptedHeaderBlock(CancelReason::timeout);
+    return 0;
 }

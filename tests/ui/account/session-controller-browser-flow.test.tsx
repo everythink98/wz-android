@@ -441,8 +441,7 @@ describe('session controller browser flow', () => {
   );
 
   it('reports a linux.do topic challenge from the main-frame response before load-end', async () => {
-    jest.useFakeTimers();
-    const hook = await renderSessionController(() => new Promise<Response>(() => {}));
+    const hook = await renderSessionController();
     const controller = new AbortController();
     let failure: unknown;
     const read = getTopic({
@@ -454,7 +453,7 @@ describe('session controller browser flow', () => {
       failure = error;
     });
     try {
-      await act(async () => jest.advanceTimersByTimeAsync(8_000));
+      await waitFor(() => expect(hook.result.current.hiddenBrowserFetchRequests.linuxDo).toBeTruthy());
       const request = hook.result.current.hiddenBrowserFetchRequests.linuxDo;
       expect(request?.url).toBe('https://linux.do/t/42.json');
       const view = await render(
@@ -492,7 +491,6 @@ describe('session controller browser flow', () => {
       await act(async () => controller.abort());
       await read;
       await hook.unmount();
-      jest.useRealTimers();
     }
   });
 

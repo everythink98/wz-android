@@ -112,7 +112,7 @@ std::vector<Bytes> readAddresses(JNIEnv* env, jobjectArray addresses) {
 Plan makePlan(JNIEnv* env, jstring host, jint port, jobjectArray addresses,
               jbyteArray config, jstring scope, jint capabilities, jboolean fresh,
               const std::shared_ptr<const Proxy>& proxy) {
-    require(port > 0 && port <= 65535 && (capabilities & ~webview::kKnownMask) == 0);
+    require(port > 0 && port <= 65535 && webview::isKnown(capabilities));
     Plan plan;
     plan.host = ascii(env, host, 253);
     checkHost(plan.host);
@@ -315,7 +315,7 @@ extern "C" JNIEXPORT jstring JNICALL
 Java_com_yuetan_net_Transport_runExchange(JNIEnv* env, jclass, jlong key, jlong id, jstring host,
         jint port, jobjectArray addresses, jbyteArray config, jstring scope, jint capabilities,
         jstring method, jstring path, jobjectArray headers, jlong length, jint timeoutMs, jint idleMs,
-        jboolean fresh, jboolean pending, jint uploadFd, jint responseFd, jobject call) {
+        jboolean fresh, jboolean pending, jint uploadFd, jint responseFd, jobject call, jlongArray timing) {
     File upload(uploadFd), response(responseFd == uploadFd ? -1 : responseFd);
     bool submitted = false;
     try {
@@ -348,10 +348,23 @@ Java_com_yuetan_net_Transport_runExchange(JNIEnv* env, jclass, jlong key, jlong 
             jboolean started = env->CallBooleanMethod(call, start);
             if (env->ExceptionCheck()) return nullptr;
             if (!started) return failure(env, false, "CANCELED");
+            if(timing) job->timing.emplace(Clock::now());
             engine->submit(id, plan);
             submitted = true;
             std::unique_lock hold(job->lock);
             job->notify.wait(hold, [&] { return job->readyForHeaders(); });
+            if(job->timing){
+                const auto& t=*job->timing;
+                // Transport.Timing reads this once, including pre-header failures.
+                const jlong values[]={
+                    static_cast<jlong>(t.phase)+1, t.ms(Phase::queue), t.ms(Phase::connect),
+                    t.ms(Phase::proxy), t.ms(Phase::tls), t.ms(Phase::send), t.ms(Phase::headers),
+                    t.rounds, t.connection, t.ordinal, t.siblings, t.initialRttUs, t.finalRttUs,
+                    t.retransmits, t.unacked
+                };
+                if(env->GetArrayLength(timing)==std::size(values))
+                    env->SetLongArrayRegion(timing,0,std::size(values),values);
+            }
             if (job->announced) {
                 // Headers and connection metadata are immutable after publication.
                 // Keep the worker free to drain, cancel or close during Java calls.

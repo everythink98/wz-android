@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { getCategories, getFeed } from '@/sources/feedRead';
 import { searchTopics } from '@/sources/searchRead';
 import { getReplies, getReply, getTopic } from '@/sources/sourceRead';
+import { createLinuxDoWebViewFallbackFetcher } from '@/sources/linuxdo/browserFallback';
 import {
   completeWindowCursor,
   firstReplyData,
@@ -528,6 +529,35 @@ describe('Android local sources', () => {
 
     expect([...tail.items, ...older.items].map((reply) => reply.commentId)).toEqual([105, 104, 103]);
     expect(fill.mock.calls.map(([ids]) => ids)).toEqual([['105'], ['103', '104']]);
+  });
+
+  it('keeps an in-budget batch of missing replies on the original JSON request', async () => {
+    vi.useFakeTimers();
+    try {
+      const { input, fill } = indexedTopic([100, 101, 102, 103], [100]);
+      const browser = vi.fn(async () => {
+        throw new Error('unexpected browser navigation');
+      });
+      const fetcher = createLinuxDoWebViewFallbackFetcher({
+        defaultFetcher: async (url, init) => {
+          if (new URL(url).pathname.endsWith('/posts.json')) {
+            await new Promise((resolve) => setTimeout(resolve, 9500));
+            expect(init?.signal?.aborted).toBe(false);
+          }
+          return input.fetcher(url);
+        },
+        webViewFetcher: browser
+      });
+      const page = getReplies({ ...input, fetcher, order: 'newest', position: { kind: 'start' }, limit: 2 });
+      await Promise.all([
+        expect(page).resolves.toMatchObject({ items: [{ commentId: 103 }] }),
+        vi.advanceTimersByTimeAsync(9500)
+      ]);
+      expect(fill).toHaveBeenCalledExactlyOnceWith(['103']);
+      expect(browser).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('distinguishes an unavailable linux.do stream from an opening-only index (TOPIC-03)', async () => {

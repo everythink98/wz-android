@@ -34,7 +34,9 @@ class YuetanExchangeTest : DohTestFixture() {
         runtime.setLocalProxyPort(49152, upstream = profile)
         val route = runtime.routeConnections
         val selected = GatewayPlan(route, ProxyTarget(host, 443), null)
-        val direct = selected.upstream(url, noSystem)
+        val upstream = selected.upstream(url, noSystem)
+        assertEquals(GatewayRoute.APP_PROXY, upstream.route)
+        val direct = upstream.proxy
         assertEquals(if (protocol == "http") Proxy.Type.HTTP else Proxy.Type.SOCKS, direct.type())
         val address = direct.address() as InetSocketAddress
         assertTrue(address.isUnresolved)
@@ -42,11 +44,11 @@ class YuetanExchangeTest : DohTestFixture() {
         assertEquals(profile.port, address.port)
         assertEquals(proxy, route.proxy)
         val custom = url.newBuilder().port(8443).build()
-        assertSame(direct, GatewayPlan(route, ProxyTarget(host, 8443), null).upstream(custom, noSystem))
+        assertSame(direct, GatewayPlan(route, ProxyTarget(host, 8443), null).upstream(custom, noSystem).proxy)
         val literal = url.newBuilder().host("8.8.8.8").build()
-        assertEquals(proxy, GatewayPlan(route, ProxyTarget(literal.host, 443), null).upstream(literal, noSystem))
+        assertEquals(proxy, GatewayPlan(route, ProxyTarget(literal.host, 443), null).upstream(literal, noSystem).proxy)
         val browser = GatewayPlan(route, ProxyTarget(host, 443), null, browser = true)
-        assertEquals(proxy, browser.upstream(url, noSystem))
+        assertEquals(proxy, browser.upstream(url, noSystem).proxy)
         runtime.blockNetworkRequests()
         assertThrows(IOException::class.java) { selected.upstream(url, noSystem) }
       }
@@ -61,7 +63,9 @@ class YuetanExchangeTest : DohTestFixture() {
       )) {
         runtime.setLocalProxyPort(49152, upstream = profile)
         val plan = GatewayPlan(runtime.routeConnections, ProxyTarget(host, 443), null)
-        assertEquals(proxy, plan.upstream(url, selector { error("unexpected system route") }))
+        val upstream = plan.upstream(url, selector { error("unexpected system route") })
+        assertEquals(GatewayRoute.APP_RELAY, upstream.route)
+        assertEquals(proxy, upstream.proxy)
       }
     } finally { runtime.blockNetworkRequests() }
   }
@@ -95,17 +99,57 @@ class YuetanExchangeTest : DohTestFixture() {
     runtime.setLocalProxyPort(null)
     try {
       val selected = GatewayPlan(runtime.routeConnections, ProxyTarget(host, 443), null)
-      assertSame(proxy, selected.upstream(url, selector { listOf(proxy, Proxy.NO_PROXY) }))
+      val system = selected.upstream(url, selector { listOf(proxy, Proxy.NO_PROXY) })
+      assertEquals(GatewayRoute.SYSTEM, system.route)
+      assertSame(proxy, system.proxy)
       assertThrows(IOException::class.java) { selected.upstream(url, selector { emptyList() }) }
-      assertSame(Proxy.NO_PROXY, selected.upstream(url, selector { listOf(Proxy.NO_PROXY) }))
+      assertSame(Proxy.NO_PROXY, selected.upstream(url, selector { listOf(Proxy.NO_PROXY) }).proxy)
       runtime.setLocalProxyPort(49152)
       assertThrows(IOException::class.java) { selected.upstream(url, selector { error("stale") }) }
       val current = GatewayPlan(runtime.routeConnections, ProxyTarget(host, 443), null)
-      assertEquals(proxy, current.upstream(url, selector { error("relay resolved at origin") }))
+      assertEquals(proxy, current.upstream(url, selector { error("relay resolved at origin") }).proxy)
       runtime.blockNetworkRequests()
       assertThrows(IOException::class.java) { current.upstream(url, selector { error("blocked") }) }
     } finally {
       runtime.blockNetworkRequests()
+    }
+  }
+
+  @Test fun literalUsesPlatformTlsAndAnEncryptedLiteralNeverDials() {
+    val loopback = java.net.InetAddress.getByName("127.0.0.1")
+    val old = ProxySelector.getDefault()
+    val dns = resolver { error("A literal needs no DNS") }
+    try {
+      ProxySelector.setDefault(selector { listOf(Proxy.NO_PROXY) })
+      java.net.ServerSocket(0, 2, loopback).use { server ->
+        server.soTimeout = 3000
+        val target = ProxyTarget("127.0.0.1", server.localPort)
+        val url = url.newBuilder().host(target.host).port(target.port).build()
+        fun exchange(answer: DohResolver.Resolution?): IOException {
+          val owner = RouteConnections.Probe(answer?.dns) { true }
+          val plan = GatewayPlan(owner, target, answer, idleTimeoutMs = 2000)
+          val request = Request.Builder().url(url).tag(GatewayPlan::class.java, plan).build()
+          val noNative = { error("A literal must not open the native transport") }
+          return YuetanEngine(owner, noNative, { _, _ -> error("unexpected handshake") }).use { engine ->
+            val operation = engine.prepare(request, OkHttpClient().newCall(request))
+            assertThrows(IOException::class.java) { operation.execute().close() }
+          }
+        }
+        val peer = background { server.accept().use { it.soTimeout = 2000; it.getInputStream().read() } }
+        exchange(null)
+        assertEquals(22, peer.get(4, TimeUnit.SECONDS))
+        // Normal address resolution never supplies ECH for a literal.
+        // Force the contradictory selection to check the last guard before I/O.
+        val origin = httpsRecordName(target.host, target.port)
+        val service = dns.peers.resolve(origin) { DohService(origin, target.host, byteArrayOf(1)) }
+        val error = exchange(DohResolver.Resolution(dns, service, listOf(loopback)))
+        assertEquals("不支持的加密目标", error.message)
+        server.soTimeout = 100
+        assertThrows(SocketTimeoutException::class.java) { server.accept().close() }
+      }
+    } finally {
+      ProxySelector.setDefault(old)
+      dns.close()
     }
   }
 
@@ -119,7 +163,9 @@ class YuetanExchangeTest : DohTestFixture() {
         val page = GatewayPlan(runtime.routeConnections, ProxyTarget(host,443), answer, browser = true)
         assertNotEquals(native.connectionScope(), page.connectionScope())
         for (plan in listOf(native, page)) {
-          assertSame(Proxy.NO_PROXY, plan.upstream(url, selector { error("DoH called system selector") }))
+          val upstream = plan.upstream(url, selector { error("DoH called system selector") })
+          assertEquals(GatewayRoute.DOH, upstream.route)
+          assertSame(Proxy.NO_PROXY, upstream.proxy)
           if (encrypted) {
             for (status in listOf("ACCEPTED","UPDATED","UNSUPPORTED","FALLBACK"))
               assertEquals(status, plan.handshake(status))
@@ -202,7 +248,9 @@ class YuetanExchangeTest : DohTestFixture() {
           it["callId"] == opaqueNetworkIdentity(call) && it["phase"] == "gateway-exchange"
         }
         assertEquals("request-2", event["requestId"])
+        assertEquals("system", event["routeMode"])
         assertEquals("direct", event["proxyType"])
+        assertFalse(event.containsKey("proxyLoopback"))
         assertEquals("canceled", event["outcome"])
         assertEquals("retired", event["cancelReason"])
         assertTrue(event.keys.containsAll(listOf("systemDnsQueueMs", "systemDnsMs", "gatewayPrepareMs")))
@@ -226,7 +274,7 @@ class YuetanExchangeTest : DohTestFixture() {
     val tag = RequestDiagnosticTag("session-test-duration", "trace-14", "request-3")
     var time = 0L
     val timing = GatewayTiming { TimeUnit.MILLISECONDS.toNanos(time) }
-    timing.proxy = Proxy.Type.HTTP
+    timing.upstream = GatewayUpstream(GatewayRoute.SYSTEM, proxy)
     time = 3; timing.enter(GatewayStage.DNS_QUEUE)
     time = 9; timing.enter(GatewayStage.DNS)
     time = 509; timing.enter(GatewayStage.PREPARE)
@@ -240,6 +288,7 @@ class YuetanExchangeTest : DohTestFixture() {
     time = 2_000; timing.record(tag, call, null)
     val event = ReadNetworkDiagnostics.snapshot().last().fields
     assertEquals("http", event["proxyType"])
+    assertEquals(false, event["proxyLoopback"])
     assertEquals("ipv4,ipv6", event["addressFamily"])
     assertEquals(2, event["addressCount"])
     assertEquals(4_437, event["gatewayBudgetMs"])

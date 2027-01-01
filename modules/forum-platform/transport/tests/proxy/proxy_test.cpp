@@ -65,6 +65,19 @@ int main() {
     CHECK(handshake(proxy, "HTTP/1.2 200 OK\r\n\r\n") == "PROXY_PROTOCOL");
     CHECK(handshake(proxy, "HTTP/1.0 2000 OK\r\n\r\n") == "PROXY_PROTOCOL");
     CHECK(handshake(proxy, "HTTP/1.0 100 Continue\r\n\r\n") == "PROXY_PROTOCOL");
+    proxy.user = {'a'};
+    proxy.password = {'b'};
+    for (auto version : {"1.0", "1.1"}) {
+        const auto prefix = std::string("HTTP/") + version;
+        CHECK(handshake(proxy, prefix + " 502 Bad Gateway\r\n\r\n") == "PROXY_REJECTED");
+        CHECK(handshake(proxy, prefix + " 407 Proxy Authentication Required\r\n\r\n") == "PROXY_REJECTED");
+        const auto reply = prefix + " 204 OK\r\nContent-Length: 9\r\n\r\n\x16\x03\x01";
+        CHECK(handshake(proxy, reply) == "OK");
+        CHECK(yt::incoming == "\x16\x03\x01");
+        CHECK(yt::outgoing.ends_with("\r\nProxy-Authorization: Basic YTpi\r\n\r\n"));
+    }
+    proxy.user.clear();
+    proxy.password.clear();
 
     proxy.kind = yt::ProxyKind::Socks5;
     const std::string success("\x05\x00\x05\x00\x00\x03", 6);
@@ -82,4 +95,23 @@ int main() {
     proxy.password = {' '};
     CHECK(handshake(proxy, std::string_view("\x05\x00", 2)) == "PROXY_PROTOCOL");
     CHECK(yt::outgoing == "\x05\x01\x02");
+
+    const std::string accepted("\x05\x02\x01\x00\x05\x00\x00\x01\x7f\0\0\1\0\0TLS", 17);
+    proxy.user.assign(255, 'a');
+    proxy.password.assign(255, 'b');
+    CHECK(handshake(proxy, accepted) == "OK" && yt::incoming == "TLS");
+    CHECK(yt::outgoing == "\x05\x01\x02\x01\xff" + std::string(255, 'a') +
+        "\xff" + std::string(255, 'b') + std::string("\x05\x01\0\x03\x0d", 5) + "forum.example\x01\xbb");
+    for (size_t n = 0; n < accepted.size() - 3; ++n)
+        CHECK(handshake(proxy, std::string_view(accepted).substr(0, n)) == "PROXY_IO");
+    for (auto [offset, value] : {std::pair{0,4}, {2,2}, {3,1}, {4,4}, {5,5}, {5,9}, {6,1}}) {
+        auto reply = accepted;
+        reply[offset] = static_cast<char>(value);
+        CHECK(handshake(proxy, reply) == (offset == 3 || value == 5 ? "PROXY_REJECTED" : "PROXY_PROTOCOL"));
+    }
+    for (auto* field : {&proxy.user, &proxy.password}) {
+        field->push_back('x');
+        CHECK(handshake(proxy, accepted) == "PROXY_CONFIG" && yt::outgoing.empty());
+        field->pop_back();
+    }
 }

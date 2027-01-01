@@ -39,6 +39,12 @@ const YAOHUO_TOPIC_PATH = /^\/(?:bbs-([0-9]+)\.html|(?:bbs\/)?(?:book_(?:view|re
 function discourseTopicIdIndex(parts) {
   return parts.length < 4 && /^\d+$/.test(parts[1]) ? 1 : 2;
 }
+/** @param {URL} url */
+function discourseTopicJson(url) {
+  if (url.hostname !== roots.linuxdo) return;
+  const match = /^\/t\/(\d+)(?:\/(\d+|posts))?\.json$/.exec(url.pathname);
+  if (match) return { id: match[1], batch: match[2] === 'posts' };
+}
 /** @param {string} id @param {unknown} slug @param {number} [floor] */
 function discourseTopicPath(id, slug, floor) {
   const title = typeof slug === 'string' && slug && !/^\d+$/.test(slug) ? encodeURIComponent(slug) + '/' : '';
@@ -122,5 +128,6 @@ module.exports = {
   forumTopicRoute,
   yaohuoLinkParameter,
   discourseTopicIdIndex,
+  discourseTopicJson,
   discourseTopicPath
 };

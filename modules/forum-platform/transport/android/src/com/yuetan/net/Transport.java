@@ -32,7 +32,7 @@ public final class Transport implements AutoCloseable {
     private static native String runExchange(long engine, long id, String host, int port,
             byte[][] addresses, byte[] config, String scope, int capabilities, String method,
             String path, String[] headers, long length, int timeoutMs, int idleMs, boolean fresh,
-            boolean pending, int uploadFd, int responseFd, Call call);
+            boolean pending, int uploadFd, int responseFd, Call call, long[] timing);
 
     /**
      * A body is single-use. Supply null and -1 for no body, or a stream and its
@@ -194,6 +194,34 @@ public final class Transport implements AutoCloseable {
         try { resource.close(); } catch (IOException | RuntimeException ignored) {}
     }
 
+    /** Frozen at final headers or failure. Negative values mean not observed.
+     * TCP metrics are socket-wide, up to the proxy when one is in use. */
+    public static final class Timing {
+        public enum Phase { QUEUE, CONNECT, PROXY, TLS, SEND, HEADERS }
+        public final Phase phase;
+        public final long queueMs, connectMs, proxyMs, tlsMs, sendMs, headersMs, dialRounds;
+        public final long connectionId, requestIndex, siblings;
+        public final long initialRttUs, finalRttUs, retransmits, unacked;
+
+        private Timing(long[] values) {
+            phase = Phase.values()[(int) values[0] - 1];
+            queueMs = values[1];
+            connectMs = values[2];
+            proxyMs = values[3];
+            tlsMs = values[4];
+            sendMs = values[5];
+            headersMs = values[6];
+            dialRounds = values[7];
+            connectionId = values[8];
+            requestIndex = values[9];
+            siblings = values[10];
+            initialRttUs = values[11];
+            finalRttUs = values[12];
+            retransmits = values[13];
+            unacked = values[14];
+        }
+    }
+
     public final class Call {
         private final Request request;
         private final CompletionStage<byte[][]> otherFamily;
@@ -211,6 +239,8 @@ public final class Transport implements AutoCloseable {
         private InputStream incoming;
         private Response response;
         private Failure failure;
+        private long[] measurements;
+        private Timing timing;
 
         private Call(Request request, CompletionStage<byte[][]> otherFamily) {
             this.request = request;
@@ -227,6 +257,13 @@ public final class Transport implements AutoCloseable {
          * A single-use call notifies its owner once, including rejection before dispatch.
          * The callback must be quick and non-throwing. */
         public Response execute(Runnable released) throws IOException {
+            return execute(released, false);
+        }
+
+        /** Available to the executing thread after execute returns or throws. */
+        public Timing timing() { return timing; }
+
+        public Response execute(Runnable released, boolean measure) throws IOException {
             String rejection;
             synchronized (active) {
                 if (executed) throw new IllegalStateException("already executed");
@@ -240,6 +277,7 @@ public final class Transport implements AutoCloseable {
                     active.add(this);
                     owners = 1;
                     onReleased = released;
+                    if (measure) measurements = new long[15];
                 }
             }
             if (rejection != null) {
@@ -256,6 +294,7 @@ public final class Transport implements AutoCloseable {
                 throw new Failure("IO", false, e);
             }
             await(ready);
+            if (measurements != null && measurements[0] != 0) timing = new Timing(measurements);
             if (response == null) throw failure;
             if (canceled) throw new Failure("CANCELED", true, null);
             return response;
@@ -375,7 +414,7 @@ public final class Transport implements AutoCloseable {
                     return runExchange(engine, id, request.host, request.port, request.addresses,
                             request.echConfig, request.scope, request.capabilities, request.method,
                             request.path, request.headers, request.length, request.timeoutMs, request.idleMs,
-                            request.fresh, otherFamily != null, upload, download, this);
+                            request.fresh, otherFamily != null, upload, download, this, measurements);
                 } catch (RuntimeException | UnsatisfiedLinkError e) {
                     // Recover only descriptors known not to have reached JNI.
                     if (download < 0 || e instanceof UnsatisfiedLinkError) {

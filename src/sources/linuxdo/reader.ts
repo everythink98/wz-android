@@ -1,6 +1,6 @@
 import { positiveNumber } from '@/domain/forum/numericValues';
 import { LINUX_DO_FEED_PAGE_SIZE } from '@/domain/forum/feedOptions';
-import { discourseTopicPath } from '@/domain/forum/topicLinkIdentity.cjs';
+import { discourseTopicJson, discourseTopicPath } from '@/domain/forum/topicLinkIdentity.cjs';
 import {
   withBrowserFetchIntent,
   withDefaultBrowserFetchIntent,
@@ -120,6 +120,8 @@ async function fetchLinuxDoJsonResponse<T>(
       url.searchParams.set(key, String(value));
     }
   }
+  const topic = discourseTopicJson(url);
+  const trackedTopicId = options.trackView && topic && !topic.batch && topic.id;
   const init: RequestInit = {
     headers: {
       ...(await linuxDoHeaders(
@@ -128,9 +130,7 @@ async function fetchLinuxDoJsonResponse<T>(
         requestOptions.csrfToken,
         options.signal
       )),
-      ...(options.trackView && /^\/t\/\d+(?:\/\d+)?\.json$/.test(url.pathname)
-        ? { 'Discourse-Track-View': '1', 'Discourse-Track-View-Topic-Id': url.pathname.match(/^\/t\/(\d+)/)![1] }
-        : {})
+      ...(trackedTopicId ? { 'Discourse-Track-View': '1', 'Discourse-Track-View-Topic-Id': trackedTopicId } : {})
     }
   };
   const { response, text } = await fetchWithTimeout(

@@ -134,7 +134,7 @@ export function withFetchGuard(fetcher: Fetcher, assertCurrent: () => void | Pro
 export const DEFAULT_REQUEST_TIMEOUT_MS = 15_000;
 const REQUEST_TIMEOUT_MESSAGE = '请求超时，请稍后重试';
 export const REQUEST_CANCELED_MESSAGE = '请求已取消';
-const REQUEST_TIMEOUT_CANCEL = Symbol.for('wz.requestTimeoutCancel');
+const REQUEST_DEADLINE = Symbol.for('wz.requestDeadline');
 const REQUEST_BODY_CLEANUP = Symbol.for('wz.requestBodyCleanup');
 
 export class RequestTimeoutError extends Error {
@@ -154,7 +154,7 @@ export class RequestCanceledError extends Error {
 }
 
 type RequestInitWithTimeout = RequestInit & {
-  [REQUEST_TIMEOUT_CANCEL]?: () => void;
+  [REQUEST_DEADLINE]?: { timeoutMs: number; cancel: () => void };
   [REQUEST_BODY_CLEANUP]?: (cleanup: () => void) => void;
 };
 
@@ -169,8 +169,12 @@ function scheduleRequestTimeout(callback: () => void, timeoutMs: number) {
   return () => clearTimeout(timer);
 }
 
+export function requestTimeoutMs(init: RequestInit | undefined) {
+  return (init as RequestInitWithTimeout | undefined)?.[REQUEST_DEADLINE]?.timeoutMs;
+}
+
 export function cancelRequestTimeoutForFallback(init: RequestInit | undefined) {
-  (init as RequestInitWithTimeout | undefined)?.[REQUEST_TIMEOUT_CANCEL]?.();
+  (init as RequestInitWithTimeout | undefined)?.[REQUEST_DEADLINE]?.cancel();
 }
 
 export function requestBodyCleanup(init: RequestInit | undefined) {
@@ -301,7 +305,7 @@ export async function fetchWithTimeout(
           ...init,
           credentials: init.credentials ?? 'include',
           signal: race.controller.signal,
-          [REQUEST_TIMEOUT_CANCEL]: race.cancelTimeout,
+          ...(timeoutMs > 0 ? { [REQUEST_DEADLINE]: { timeoutMs, cancel: race.cancelTimeout } } : {}),
           ...(consumeResponse
             ? {
                 // A composed transport may retain its abort link until the caller finishes consuming the body.

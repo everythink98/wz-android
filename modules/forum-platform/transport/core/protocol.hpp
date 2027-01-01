@@ -18,6 +18,7 @@ struct Exchange {
     int64_t length = -1; // -1: absent, >=0: fixed size, unknownLength: streaming
     // The protocol can consume the final bytes before the TLS writer accepts them.
     bool writePending = false;
+    bool headersWritten = false;
     virtual ~Exchange() = default;
     // All callbacks run on the owning I/O thread. No callback may block.
     virtual int readUpload(uint8_t* dest, size_t n) noexcept = 0; // >0 bytes, 0 EOF, -1 error, -2 EAGAIN
@@ -35,15 +36,21 @@ struct Output {
     std::span<const uint8_t> bytes;
     // Empty for connection control frames. A stalled write may outlive cancellation.
     std::weak_ptr<Exchange> owner;
+    // A header block can span multiple serializer buffers or CONTINUATION frames.
+    bool endsHeaders = false;
 };
 enum class CancelReason { caller, timeout };
 class Protocol {
+protected:
+    uint64_t responseProgress = 0;
 public:
+    // Only accepted response headers and non-empty body data prove peer progress.
+    uint64_t responses() const { return responseProgress; }
     virtual ~Protocol() = default;
     virtual size_t capacity() const = 0; // remaining requests we can admit, 0 if draining
     virtual bool draining() const = 0; // do not reuse this session
     virtual void submit(Stream request) = 0; // throws before accepting on failure
-    // The owner completes the request. Only an I/O timeout can put a live connection into drain.
+    // The owner completes the request. The protocol decides whether siblings can restore reuse.
     virtual void cancel(const Stream& request, CancelReason reason = CancelReason::caller) = 0;
     virtual void pump() = 0; // called after pipe progress or before output
     virtual Output output() = 0; // bytes valid until next output(), caller copies

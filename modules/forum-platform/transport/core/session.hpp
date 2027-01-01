@@ -3,6 +3,7 @@
 #include "protocol.hpp"
 #include "proxy.hpp"
 #include "tls.hpp"
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -16,6 +17,27 @@
 
 namespace yt {
 using Clock = std::chrono::steady_clock;
+
+// One I/O owner writes until final headers or termination. The JNI reader
+// observes only the frozen snapshot, through Work::readyForHeaders().
+enum class Phase { queue, connect, proxy, tls, send, headers };
+struct ExchangeTiming {
+    explicit ExchangeTiming(Clock::time_point now) : since(now) { elapsed.fill(Clock::duration{-1}); }
+    Phase phase=Phase::queue;
+    int rounds=0;
+    int64_t connection=-1, ordinal=-1, siblings=-1;
+    int64_t initialRttUs=-1, finalRttUs=-1, retransmits=-1, unacked=-1;
+    void enter(Phase next) noexcept;
+    void submit(int fd, int64_t id, int64_t index, size_t active) noexcept;
+    void stop(bool socketLive) noexcept;
+    int64_t ms(Phase) const noexcept;
+private:
+    std::optional<Clock::time_point> since;
+    std::array<Clock::duration,6> elapsed;
+    int socket=-1;
+    int64_t initialRetransmits=-1;
+    void accumulate(Clock::time_point now) noexcept;
+};
 
 struct File {
     int fd;
@@ -69,6 +91,7 @@ struct Work final : Exchange {
     std::string protocol, ech;
     Bytes verifiedPeer;
     bool reused=false;
+    std::optional<ExchangeTiming> timing;
 
     int readUpload(uint8_t*,size_t) noexcept override;
     bool uploadReady() const noexcept override;
@@ -109,8 +132,10 @@ private:
     // The I/O thread owns the plan. Published changes and pool readers share gate.
     Plan plan;
     int availableMs=0;
-    std::optional<std::chrono::nanoseconds> idleSince;
-    int idleRemainingMs() const;
+    // A request can outlive a suspend. Only the peer renews a live connection.
+    std::optional<std::chrono::nanoseconds> lastPeerAt;
+    int reuseRemainingMs() const;
+    void peerProgress();
     void publish(const Work&, int setupMs);
     File wake;
     std::atomic<bool> stopping{false}, ended{false};

@@ -1,3 +1,4 @@
+import { discourseTopicJson } from '@/domain/forum/topicLinkIdentity.cjs';
 import {
   diagnosticRef,
   endpointClass,
@@ -8,6 +9,7 @@ import {
   safeExceptionKind,
   safeFields,
   safeMethod,
+  safeNetworkType,
   sanitizeErrorStack,
   type DiagnosticArea,
   type DiagnosticEvent,
@@ -110,8 +112,9 @@ export function withDiagnosticFetcher(trace: DiagnosticTrace, fetcher: Diagnosti
     };
     try {
       const url = new URL(input);
-      const topicId = url.hostname === 'linux.do' && url.pathname.match(/^\/t\/(\d+)(?:\/\d+)?\.json$/)?.[1];
-      if (topicId && requestFields.method === 'GET') {
+      const topic = discourseTopicJson(url);
+      if (topic && !topic.batch && requestFields.method === 'GET') {
+        const topicId = topic.id;
         const headers = new Headers(requestInit.headers);
         Object.assign(requestFields, {
           source: 'linuxdo',
@@ -181,9 +184,19 @@ export function diagnosticRequestFields(init?: RequestInit): Pick<DiagnosticFiel
   return context ? { requestId: context.requestId } : {};
 }
 
-export function withNativeDiagnosticRequest(init?: RequestInit): RequestInit | undefined {
+export function withNativeDiagnosticRequest(
+  init: RequestInit | undefined,
+  admission: { networkType?: string; latencyMs: number; timeoutMs?: number }
+): RequestInit | undefined {
   const context = diagnosticRequestContext(init);
   if (!context) return init;
+  markDiagnosticStage(context.trace, 'transport', {
+    state: 'network-ready',
+    requestId: context.requestId,
+    networkType: safeNetworkType(admission.networkType),
+    latencyMs: admission.latencyMs,
+    timeoutMs: admission.timeoutMs
+  });
   const headers = new Headers(init?.headers);
   headers.set('X-WZ-Diagnostic-Session', context.trace.appSessionId);
   headers.set('X-WZ-Diagnostic-Trace', context.trace.traceId);

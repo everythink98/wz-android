@@ -7,6 +7,7 @@
 #include <openssl/bytestring.h>
 #include <openssl/ssl.h>
 
+#include <algorithm>
 #include <string>
 #include <vector>
 
@@ -16,18 +17,72 @@ struct Probe {
     int result = -1;
 };
 
+// A missing optional extension is an empty list. A malformed one invalidates
+// the entire sample, so it can never be cached as an observed absence.
+bool extensionList(const SSL_CLIENT_HELLO* ch, uint16_t type, CBS* list, bool optional = false) {
+    const uint8_t* ext = nullptr;
+    size_t length = 0;
+    if (!SSL_early_callback_ctx_extension_get(ch, type, &ext, &length)) {
+        CBS_init(list, nullptr, 0);
+        return optional;
+    }
+    CBS payload;
+    CBS_init(&payload, ext, length);
+    return CBS_get_u16_length_prefixed(&payload, list) && !CBS_len(&payload) && CBS_len(list);
+}
+
+int alpsPreference(const SSL_CLIENT_HELLO* ch) {
+    int result = yt::webview::kNoAlps;
+    for (auto type : {TLSEXT_TYPE_application_settings_old, TLSEXT_TYPE_application_settings}) {
+        CBS list;
+        if (!extensionList(ch, type, &list, true)) return -1;
+        while (CBS_len(&list)) {
+            CBS protocol;
+            if (!CBS_get_u8_length_prefixed(&list, &protocol) || !CBS_len(&protocol)) return -1;
+            if (!CBS_mem_equal(&protocol, reinterpret_cast<const uint8_t*>("h2"), 2)) continue;
+            if (result != yt::webview::kNoAlps) return -1;
+            result = type == TLSEXT_TYPE_application_settings_old ? yt::webview::kLegacyAlps : 0;
+        }
+    }
+    return result;
+}
+
+int groupPreference(const SSL_CLIENT_HELLO* ch) {
+    CBS groups, shares;
+    if (!extensionList(ch, TLSEXT_TYPE_supported_groups, &groups) ||
+        !extensionList(ch, TLSEXT_TYPE_key_share, &shares)) return -1;
+    bool x25519 = false, hybrid = false;
+    while (CBS_len(&groups)) {
+        uint16_t group;
+        if (!CBS_get_u16(&groups, &group)) return -1;
+        if (group == SSL_GROUP_X25519) x25519 = true;
+        if (group == SSL_GROUP_X25519_MLKEM768) hybrid = true;
+    }
+    bool x25519Share = false, hybridShare = false;
+    while (CBS_len(&shares)) {
+        uint16_t group;
+        CBS bytes;
+        if (!CBS_get_u16(&shares, &group) || !CBS_get_u16_length_prefixed(&shares, &bytes) ||
+            !CBS_len(&bytes)) return -1;
+        if (group == SSL_GROUP_X25519) x25519Share = true;
+        if (group == SSL_GROUP_X25519_MLKEM768) hybridShare = true;
+    }
+    // Only adapt the hybrid offer on top of a confirmed X25519 baseline.
+    // Group support does not imply an initial share. Never copy key data.
+    if (!x25519 || !x25519Share || (hybridShare && !hybrid)) return -1;
+    if (!hybrid) return yt::webview::kNoHybridGroup;
+    return hybridShare ? 0 : yt::webview::kHybridGroupOnly;
+}
+
 ssl_select_cert_result_t examine(const SSL_CLIENT_HELLO* ch) {
     auto* probe = static_cast<Probe*>(SSL_get_app_data(ch->ssl));
     const char* sni = SSL_get_servername(ch->ssl, TLSEXT_NAMETYPE_host_name);
     if (!probe || !sni || probe->local != sni) return ssl_select_cert_error;
 
-    const uint8_t* ext = nullptr;
-    size_t length = 0;
-    if (!SSL_early_callback_ctx_extension_get(ch, TLSEXT_TYPE_signature_algorithms, &ext, &length))
-        return ssl_select_cert_error;
-    CBS payload, list;
-    CBS_init(&payload, ext, length);
-    if (!CBS_get_u16_length_prefixed(&payload, &list) || CBS_len(&payload) || !CBS_len(&list))
+    const int alps = alpsPreference(ch);
+    const int groups = groupPreference(ch);
+    CBS list;
+    if (alps < 0 || groups < 0 || !extensionList(ch, TLSEXT_TYPE_signature_algorithms, &list))
         return ssl_select_cert_error;
     bool standard = false;
     bool signatureGrease = false;
@@ -41,9 +96,21 @@ ssl_select_cert_result_t examine(const SSL_CLIENT_HELLO* ch) {
             ++mlDsa;
     }
     if (!standard || (mlDsa != 0 && mlDsa != 3)) return ssl_select_cert_error;
+    const uint8_t* ext = nullptr;
+    size_t length = 0;
     bool advertised = SSL_early_callback_ctx_extension_get(
         ch, TLSEXT_TYPE_encrypted_client_hello, &ext, &length);
-    probe->result = (advertised ? yt::webview::kEchGrease : 0)
+    const size_t ech = advertised ? yt::webview::kExtensionHeader + length : 0;
+    size_t padding = 0;
+    if (SSL_early_callback_ctx_extension_get(ch, TLSEXT_TYPE_padding, &ext, &length)) {
+        if (!length || !std::all_of(ext, ext + length, [](uint8_t b) { return b == 0; }))
+            return ssl_select_cert_error;
+        padding = yt::webview::kExtensionHeader + length;
+    }
+    const int policy = yt::webview::paddingObservation(
+        SSL3_HM_HEADER_LENGTH + ch->client_hello_len, padding, ech);
+    if (policy < 0) return ssl_select_cert_error;
+    probe->result = alps | groups | policy | (advertised ? yt::webview::kEchGrease : 0)
                   | (mlDsa == 3 ? yt::webview::kMlDsa : 0)
                   | (signatureGrease ? 0 : yt::webview::kNoSignatureGrease);
     return ssl_select_cert_retry;
@@ -59,8 +126,8 @@ Java_com_yuetan_net_Transport_localCapabilities(
     if (!p) return -1;
     probe.local = p;
     env->ReleaseStringUTFChars(name, p);
-    if (probe.local.size() != 42 || probe.local.substr(32) != ".localhost" ||
-        probe.local.substr(0, 32).find_first_not_of("0123456789abcdef") != std::string::npos)
+    if (probe.local.size() != 23 || probe.local.substr(13) != ".localhost" ||
+        probe.local.substr(0, 13).find_first_not_of("0123456789abcdefghijklmnopqrstuvwxyz") != std::string::npos)
         return -1;
     int n = env->GetArrayLength(packet);
     if (n < 6 || n > 16389) return -1;

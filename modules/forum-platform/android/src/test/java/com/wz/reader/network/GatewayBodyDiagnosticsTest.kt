@@ -75,16 +75,19 @@ class GatewayBodyDiagnosticsTest {
     }
   }
 
-  @Test fun onlyEofCompletesGatewayImageAndReportsItsBytesOnce() {
-    withClients(GatewaySender { r, _, _ -> reply(r).header("Content-Type", "image/png").build() }) { _, media ->
-      val call = media.newCall(imageDiagnosticRequest(request, true))
-      call.execute().use {
-        assertTrue("response headers are not a completed download", call.terminals().isEmpty())
-        assertEquals("received", it.body!!.string())
+  @Test fun onlyEofCompletesTaggedForumAndImageDownloadsAndReportsBytesOnce() {
+    withClients(GatewaySender { r, _, _ -> reply(r).build() }) { forum, media ->
+      val tag = RequestDiagnosticTag("session-test-body", "trace-16", "request-5")
+      val article = request.newBuilder().tag(RequestDiagnosticTag::class.java, tag).build()
+      for (call in listOf(forum.newCall(article), media.newCall(imageDiagnosticRequest(request, true)))) {
+        call.execute().use {
+          assertTrue("response headers are not a completed download", call.terminals().isEmpty())
+          assertEquals("received", it.body!!.string())
+        }
+        call.cancel() // Consumer cleanup after EOF cannot change an already completed result.
+        assertEquals(8L, call.events().single { it["phase"] == "response-body-end" }["byteCount"])
+        assertEquals("success", call.terminals().single()["outcome"])
       }
-      call.cancel() // Consumer cleanup after EOF cannot change an already completed result.
-      assertEquals(8L, call.events().single { it["phase"] == "response-body-end" }["byteCount"])
-      assertEquals("success", call.terminals().single()["outcome"])
     }
   }
 
@@ -122,6 +125,37 @@ class GatewayBodyDiagnosticsTest {
       assertEquals(sent, event["mayHaveSent"])
       assertEquals(code.takeUnless { reason != null }, event["transportError"])
       assertFalse(event.containsKey("connectionReused"))
+    }
+  }
+
+  @Test fun redialTimingKeepsUnsignedCountersAndOmitsUnavailableSamplesOnFailure() {
+    val constructor = com.yuetan.net.Transport.Timing::class.java
+      .getDeclaredConstructor(LongArray::class.java).apply { isAccessible = true }
+    val tag = RequestDiagnosticTag("session-test-redial", "trace-15", "request-2")
+    for (sent in listOf(false, true)) {
+      val call = OkHttpClient().newCall(request)
+      val timing = GatewayTiming()
+      timing.executing(8000)
+      val absent = -1L
+      val values = if (sent)
+        longArrayOf(6, 1, 4, absent, 3500, 2, 19, 3, 11, 1, 0, 0xffffffffL, 9, 0, 2)
+      else longArrayOf(4, 1, 4, absent, 7995, absent, absent, 3, absent, absent, absent,
+        absent, absent, absent, absent)
+      timing.transport = constructor.newInstance(values)
+      timing.record(tag, call, if (sent) GatewayCancelReason.CALLER else null,
+        nativeError(if (sent) "CANCELED" else "TIMEOUT", sent))
+      val event = call.events().single()
+      assertEquals(if (sent) "headers" else "tls", event["transportPhase"])
+      assertEquals(3L, event["dialRounds"])
+      assertFalse(event.containsKey("proxyHandshakeMs"))
+      if (sent) {
+        assertEquals(0xffffffffL, event["tcpRttStartUs"])
+        assertEquals(9L, event["tcpRttEndUs"])
+        assertEquals(0L, event["tcpRetransmits"])
+        assertEquals(2L, event["tcpUnacked"])
+      } else {
+        assertFalse(event.keys.any { it.startsWith("tcpRtt") || it == "tcpRetransmits" || it == "tcpUnacked" })
+      }
     }
   }
 
@@ -168,16 +202,20 @@ class GatewayBodyDiagnosticsTest {
             operation.execute()
           }
         }
-        withClients(sender) { forum, _ ->
+        withClients(sender) { forum, media ->
           val tag = RequestDiagnosticTag("session-test-retire", "trace-15", "request-4")
-          val call = forum.newCall(request.newBuilder().tag(RequestDiagnosticTag::class.java, tag).build())
-          assertThrows(java.io.InterruptedIOException::class.java) { call.execute().close() }
-          if (cancel == OuterCancel.AFTER_FAILURE) call.cancel()
-          assertEquals(cancel != OuterCancel.NEVER, call.isCanceled())
-          val exchange = call.events().single { it["phase"] == "gateway-exchange" }
-          assertEquals("canceled", exchange["outcome"])
-          assertEquals(if (cancel == OuterCancel.DURING_DNS) "caller" else "retired", exchange["cancelReason"])
-          assertEquals(cancel.name, listOf("canceled"), call.terminals().map { it["outcome"] })
+          val article = request.newBuilder().tag(RequestDiagnosticTag::class.java, tag).build()
+          for (call in listOf(forum.newCall(article), media.newCall(imageDiagnosticRequest(request, true)))) {
+            assertThrows(java.io.InterruptedIOException::class.java) { call.execute().close() }
+            if (cancel == OuterCancel.AFTER_FAILURE) call.cancel()
+            assertEquals(cancel != OuterCancel.NEVER, call.isCanceled())
+            val exchange = call.events().single { it["phase"] == "gateway-exchange" }
+            if (call.request() === article) assertEquals("request-4", exchange["requestId"])
+            else assertEquals("glide", exchange["imageConsumer"])
+            assertEquals("canceled", exchange["outcome"])
+            assertEquals(if (cancel == OuterCancel.DURING_DNS) "caller" else "retired", exchange["cancelReason"])
+            assertEquals(cancel.name, listOf("canceled"), call.terminals().map { it["outcome"] })
+          }
         }
       }
     } finally {

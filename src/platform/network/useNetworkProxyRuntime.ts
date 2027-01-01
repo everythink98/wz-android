@@ -8,6 +8,7 @@ import {
   cancelRequestTimeoutForFallback,
   prepareDeferredRequestToSend,
   prepareRequestToSend,
+  requestTimeoutMs,
   uploadTransportFromInit,
   type Fetcher
 } from './request';
@@ -37,9 +38,17 @@ export function useNetworkProxyRuntime({
   const defaultTransport = useMemo(() => decorateTransport?.(transport) ?? transport, [transport, decorateTransport]);
 
   const networkProxyFetcher: Fetcher = useCallback(
-    (input, init) =>
-      session.withReadyConnection((assertActive) => {
-        const requestInit = Platform.OS === 'android' ? withNativeDiagnosticRequest(init) : init;
+    (input, init) => {
+      const queuedAt = Date.now();
+      return session.withReadyConnection((assertActive) => {
+        const requestInit =
+          Platform.OS === 'android'
+            ? withNativeDiagnosticRequest(init, {
+                networkType: session.actions.readCurrentNetworkProxyStatus().networkType,
+                latencyMs: Math.max(0, Date.now() - queuedAt),
+                timeoutMs: requestTimeoutMs(init)
+              })
+            : init;
         const withReadIntent = withNativeForumReadIntent(input, requestInit);
         const uploadSpec = baseFetcher ? undefined : uploadTransportFromInit(withReadIntent);
         if (uploadSpec) {
@@ -57,7 +66,8 @@ export function useNetworkProxyRuntime({
         }
         const preparedInit = prepareRequestToSend(withReadIntent);
         return defaultTransport(input, preparedInit);
-      }),
+      });
+    },
     [baseFetcher, decorateTransport, defaultTransport, session]
   );
 

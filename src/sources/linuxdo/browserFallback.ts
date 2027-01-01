@@ -1,3 +1,4 @@
+import { discourseTopicJson } from '@/domain/forum/topicLinkIdentity.cjs';
 import {
   canContainCloudflareChallengePage,
   cloudflareChallengeDiagnostics,
@@ -8,6 +9,7 @@ import {
 import { browserFetchIntentFromInit, type BrowserFallbackPolicy } from '@/platform/network/browserFetchIntent';
 import {
   DEFAULT_REQUEST_TIMEOUT_MS,
+  requestTimeoutMs,
   requestBodyCleanup,
   withAbortableTimeout,
   type Fetcher
@@ -51,6 +53,13 @@ async function fetchLinuxDoDirectly(
   hasTransportFallback: boolean
 ): Promise<DirectRead> {
   const registerBodyCleanup = requestBodyCleanup(init);
+  // Only a read with a second transport needs an earlier deadline for switching.
+  const deadline = hasTransportFallback
+    ? {
+        timeoutMs: LINUXDO_DIRECT_FETCH_TIMEOUT_MS,
+        timeoutError: () => new LinuxDoDirectFetchTimeoutError('linux.do direct fetch timeout')
+      }
+    : { timeoutMs: requestTimeoutMs(init) ? 0 : DEFAULT_REQUEST_TIMEOUT_MS };
   let detachAbort: (() => void) | undefined;
   const direct = await withAbortableTimeout(
     async (signal) => {
@@ -76,16 +85,13 @@ async function fetchLinuxDoDirectly(
     },
     {
       signal: init?.signal,
-      timeoutMs: hasTransportFallback ? LINUXDO_DIRECT_FETCH_TIMEOUT_MS : DEFAULT_REQUEST_TIMEOUT_MS,
+      ...deadline,
       deferAbortCleanup:
         registerBodyCleanup &&
         ((cleanup) => {
           detachAbort = cleanup;
           registerBodyCleanup(cleanup);
-        }),
-      ...(hasTransportFallback
-        ? { timeoutError: () => new LinuxDoDirectFetchTimeoutError('linux.do direct fetch timeout') }
-        : {})
+        })
     }
   );
   return { ...direct, detachAbort };
@@ -177,9 +183,11 @@ export function createLinuxDoWebViewFallbackFetcher({
     const target = new URL(url);
     // Credit owns its request deadline and visible verification.
     if (target.origin === LINUXDO_CREDIT_URL) return defaultFetcher(input, init);
-    // Navigation can show a verification page, but /search needs XHR headers for JSON.
+    // Search and topic reads (including batches) share their caller's deadline.
+    // An explicit challenge can still hand off to the browser.
     const needsSearchJson = target.origin + target.pathname === LINUXDO_SEARCH_URL;
-    const allowTransportFallback = () => method === 'GET' && !needsSearchJson && allowWebViewFallback(url, 'transport');
+    const directOnly = needsSearchJson || Boolean(discourseTopicJson(target));
+    const allowTransportFallback = () => method === 'GET' && !directOnly && allowWebViewFallback(url, 'transport');
     const requestStartGeneration = currentReadNetworkRuntimeGeneration();
     let direct: DirectRead;
     try {

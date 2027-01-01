@@ -186,11 +186,9 @@ internal class YuetanEngine(
     }
 
     fun execute(): Response {
-      // Trace only tagged system-route requests. Leave media, probes and browser
-      // traffic off this path, and do not create a second call terminal event.
-      val tag = if (owner is RouteConnections.NoAppOverride && !plan.literal && !plan.browser)
-        request.tag(RequestDiagnosticTag::class.java) else null
-      if (tag == null) return exchange(null)
+      if (plan.literal || plan.browser || owner is RouteConnections.Probe) return exchange(null)
+      val tag = request.tag(RequestDiagnosticTag::class.java)
+      if (tag == null && outer.request().tag(ImageDiagnosticTag::class.java) == null) return exchange(null)
       val timing = GatewayTiming()
       var reason: GatewayCancelReason? = null
       var failure: Transport.Failure? = null
@@ -208,8 +206,9 @@ internal class YuetanEngine(
     private fun exchange(timing: GatewayTiming?): Response {
       try {
         if (stopped()) throw GatewayCanceled()
-        val proxy = plan.upstream(request.url)
-        timing?.proxy = proxy.type()
+        val upstream = plan.upstream(request.url)
+        timing?.upstream = upstream
+        val proxy = upstream.proxy
         val host = plan.target.host
         if (plan.literal) return literal(proxy)
         val path = YuetanMessage.path(request)
@@ -273,7 +272,11 @@ internal class YuetanEngine(
           // From execute() onward Transport releases the permit, even on rejection.
           timing?.executing(budgetMs)
           handedOff = true
-          val result = call.execute(permit::close)
+          val result = try {
+            call.execute(permit::close, timing != null)
+          } finally {
+            timing?.transport = call.timing()
+          }
           try {
             timing?.headers(result.reused)
             checkActive()

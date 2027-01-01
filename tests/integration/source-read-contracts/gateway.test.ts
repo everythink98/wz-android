@@ -1100,6 +1100,19 @@ describe('Android local sources', () => {
     expect(webViewFetcher).toHaveBeenCalledTimes(1);
   });
 
+  it('keeps a slow untracked linux.do topic on the original request', async () => {
+    vi.useFakeTimers();
+    const direct = vi.fn<Fetcher>(
+      () => new Promise((resolve) => setTimeout(() => resolve(linuxDoTopicJson(42, 'original topic')), 8_144))
+    );
+    const browser = vi.fn(async () => linuxDoTopicJson(42, 'second request'));
+    const result = getTopic({ source: 'linuxdo', id: '42', fetcher: linuxDoFallback(direct, browser) });
+    await vi.advanceTimersByTimeAsync(10_000);
+    await expect(result).resolves.toMatchObject({ title: 'original topic' });
+    expect(direct).toHaveBeenCalledTimes(1);
+    expect(browser).not.toHaveBeenCalled();
+  });
+
   it('retries a linux.do JSON read once through the WebView fallback after Cloudflare', async () => {
     const recordedEvents = captureDiagnosticEvents();
     const normalFetcher = vi.fn(async () => challengeResponse());

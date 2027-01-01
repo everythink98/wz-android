@@ -952,7 +952,7 @@
         "modules/forum-platform/transport/core/exchange.cpp",
         "modules/forum-platform/transport/core/tls.cpp",
         "modules/forum-platform/transport/core/bindings.cpp",
-        "modules/forum-platform/transport/scripts/boringssl-signature-grease.patch",
+        "modules/forum-platform/transport/scripts/boringssl-clienthello.patch",
         "modules/forum-platform/android/src/main/java/com/wz/reader/network/GatewayChain.java",
         "modules/forum-platform/android/src/main/java/com/wz/reader/network/GatewayDispatch.kt",
         "modules/forum-platform/android/src/main/java/com/wz/reader/network/GatewaySessions.kt",

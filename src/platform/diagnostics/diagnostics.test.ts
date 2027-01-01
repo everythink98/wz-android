@@ -235,7 +235,11 @@ describe('diagnostic traces', () => {
     const fetcher = withDiagnosticFetcher(trace, async (_input, init) => {
       const copied = { ...init, signal: new AbortController().signal };
       copies.push(copied);
-      const native = withNativeDiagnosticRequest(copied);
+      const native = withNativeDiagnosticRequest(copied, {
+        networkType: copies.length === 1 ? 'wifi' : 'private.invalid',
+        latencyMs: 250,
+        timeoutMs: 30000
+      });
       contexts.push({ ...diagnosticRequestFields(copied), headers: new Headers(native?.headers) });
       expect(diagnosticTraceForRequest(copied)).toBe(trace);
       await Promise.resolve();
@@ -247,10 +251,13 @@ describe('diagnostic traces', () => {
       expect(context.headers.get('X-WZ-Diagnostic-Request')).toBe(context.requestId);
       expect(context.headers.get('X-WZ-Diagnostic-Trace')).toBe(trace.traceId);
       expect(context.headers.get('X-WZ-Diagnostic-Session')).toBe(trace.appSessionId);
-      expect(events.filter((event) => event.requestId === context.requestId).map((event) => event.state)).toEqual([
-        'start',
-        'finish'
-      ]);
+      const stages = events.filter((event) => event.requestId === context.requestId);
+      expect(stages.map((event) => event.state)).toEqual(['start', 'network-ready', 'finish']);
+      expect(stages[1]).toMatchObject({
+        networkType: context === contexts[0] ? 'wifi' : 'unknown',
+        latencyMs: 250,
+        timeoutMs: 30000
+      });
     }
     expect(copies.every((copy) => diagnosticRequestContext(copy) === undefined)).toBe(true);
     expect(original).toEqual({ method: 'GET', headers: { Accept: 'application/json' } });
