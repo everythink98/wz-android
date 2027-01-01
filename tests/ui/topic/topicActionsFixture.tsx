@@ -288,6 +288,7 @@ export async function renderActions({
         active: props.active ?? active,
         sessionEpochs: props.sessionEpochs,
         linuxDoUserAgent: () => 'safe-agent',
+        getReadRouteSignal: async () => new AbortController().signal,
         openLogin,
         showLinuxDoVerification,
         ensureNodeImageApiKey,

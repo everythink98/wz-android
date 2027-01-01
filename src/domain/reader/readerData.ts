@@ -464,6 +464,16 @@ export function followRemovalKey(user: FollowIdentity) {
   return (numberedFollowName(user) ? linuxDoUidRemovalPrefix : 'linuxdo-name:') + user.id;
 }
 
+// A pre-upgrade numeric deletion might belong to either owner of the v2 key.
+// Keep it intact and never store a follow that the same backup reader would reject.
+export function assertFollowAfterLegacyRemoval(followedAt: string, local?: string, incoming?: string) {
+  if (!local && !incoming) return;
+  const removedAt = Math.max(local ? Date.parse(local) : 0, incoming ? Date.parse(incoming) : 0);
+  if (Date.parse(followedAt) > removedAt) return;
+  const time = new Date(removedAt).toLocaleString();
+  throw new Error(`旧版 linux.do 删除标记（${time}）归属不明。请核对关注列表和设备时间，在此时间之后重新关注。`);
+}
+
 // Only a profile containing both fields proves a link. A reused name cannot join two accounts.
 function followAliases(profiles: Iterable<FollowIdentity>) {
   const byId = new Map<string, string>();
@@ -571,7 +581,6 @@ export function resolveFollowChange<T extends FollowIdentityRow & { at: string }
       !row ||
       row.key !== selected.storageKey ||
       row.at !== selected.followedAt ||
-      userKey(row) !== raw ||
       row.username !== user.username ||
       followRemovalKey(row) !== followRemovalKey(user) ||
       linked.get(row.key) !== selected.linkedUserId
@@ -579,9 +588,8 @@ export function resolveFollowChange<T extends FollowIdentityRow & { at: string }
       return;
   }
   const targets = selected ? [raw] : followMemberKeys(members, user, numberedFollowName(user));
-  if (!targets) throw new Error('无法确认该用户的编号，请刷新个人页重试，或在关注列表中核对原记录。');
-  const identities = targets.map((target) => names.get(target) ?? target);
-  const group = identities.flatMap((name) => groups.get(name) ?? []);
+  if (!targets) throw new Error('无法确认用户编号。请刷新个人页，或在关注列表中核对旧记录，确认可以移除后再重新关注。');
+  const group = targets.flatMap((target) => groups.get(names.get(target) ?? target) ?? []);
   if (!group.length && rows.some((row) => row.key === raw)) return;
   // A disputed username can be a storage key without being a safe deletion marker.
   const markerKeys = new Set(group.map(followRemovalKey));
@@ -862,25 +870,15 @@ function mergeFollows(local: ReaderRecords, remote: ReaderRecords) {
   const deleted = local.deletedRecords.followedUsers;
   const removed = remote.deletedRecords.followedUsers;
   const { records: live, markers } = mergeCollection(byOwner(local), byOwner(remote), deleted, removed, (row) => row);
-  const portable: ReaderRecords['followedUsers'] = {};
+  // Persist the same source:id used by direct follows and v2. Only the library
+  // groups aliases, including old v4 rows already stored under a profile name.
+  const records: ReaderRecords['followedUsers'] = {};
   for (const row of Object.values(live)) {
     const key = userKey(row.user);
     // Check both original maps even if retention has since evicted a marker.
-    if (
-      (deleted[key] && Date.parse(deleted[key]) >= savedTime(row)) ||
-      (removed[key] && Date.parse(removed[key]) >= savedTime(row))
-    )
-      throw new Error('旧版 linux.do 删除标记无法区分数字用户名和用户编号。请先核对关注记录，原资料未修改。');
-    if (portable[key]) checkPortableFollow(portable[key], row);
-    portable[key] = row;
-  }
-  const names = followAliases(Object.values(portable).map(({ user }) => user));
-  const records: ReaderRecords['followedUsers'] = {};
-  for (const [key, row] of Object.entries(portable)) {
-    // If both identities survive, keep their original timestamps and ids.
-    // The library groups live aliases for membership, paging and removal.
-    const name = names.get(key);
-    records[name && !portable[name] ? name : key] = row;
+    assertFollowAfterLegacyRemoval(row.followedAt, deleted[key], removed[key]);
+    if (records[key]) checkPortableFollow(records[key], row);
+    records[key] = row;
   }
   return { records, markers };
 }

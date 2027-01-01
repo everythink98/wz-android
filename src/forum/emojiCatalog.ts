@@ -39,7 +39,7 @@ export async function readEmojiCatalogOnce(
 // A recycled list row must not restart a failed catalog read or a verification loop.
 // Topic and composer readers still populate the same cache on foreground success.
 export function titleEmojiQuery(read: ReadGateway['getEmojiUrls'], active: boolean) {
-  return emojiCatalog('linuxdo', active, {
+  return emojiCatalog('linuxdo', active, 'title', {
     queryFn: async ({ client, signal }) => {
       await readEmojiCatalogOnce(client, read, signal, true);
       return true;
@@ -51,7 +51,7 @@ export function titleEmojiQuery(read: ReadGateway['getEmojiUrls'], active: boole
 }
 
 export function discourseEmojiQuery(source: DiscourseSource | null, read: ReadGateway['getEmojiUrls'], active = true) {
-  return emojiCatalog(source, active, {
+  return emojiCatalog(source, active, 'foreground', {
     queryFn: async ({ client, signal }) => {
       await retryEmojiCatalog(() => readEmojiCatalogOnce(client, read, signal), signal);
       return true;

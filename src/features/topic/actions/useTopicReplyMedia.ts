@@ -34,7 +34,7 @@ import {
 } from '../replyAttachmentFiles';
 import { canSubmitReplyToTopic, topicReplyActionKey } from './actionHelpers';
 import { HandledMutationError, TopicWriteFailure } from './topicActionDelivery';
-import { topicReplyTargetKey } from './replyTarget';
+import { privateReplyTarget, topicReplyTargetKey } from './replyTarget';
 import type {
   TopicMutationTools,
   ReplyEditingTools,
@@ -63,6 +63,7 @@ export function useTopicReplyMedia(
     queryClient,
     ensureNodeImageApiKey,
     linuxDoUserAgent,
+    linuxDoFetcher,
     fetcher,
     reject401Fetcher,
     currentWritableTicket,
@@ -77,7 +78,7 @@ export function useTopicReplyMedia(
     ReplyEditingTools &
     Pick<TopicActionsRuntime, 'isRouteFocused' | 'ensureNodeImageApiKey' | 'fetcher'> &
     Pick<TopicWriteControls, 'assertWritableTicket'> &
-    Pick<TopicSiteRequests, 'runLinuxDoRequest'>,
+    Pick<TopicSiteRequests, 'runLinuxDoRequest' | 'linuxDoFetcher'>,
   actionBusy: boolean
 ) {
   const {
@@ -345,14 +346,13 @@ export function useTopicReplyMedia(
                         throw new HandledMutationError('已取消上传', 'canceled', 'canceled');
                       assertUploadOwner();
                       if (isDiscourseSource(actionTopic.source)) {
+                        const privateMessage = privateReplyTarget(actionTopic, editTarget);
+                        const uploadFetcher = linuxDoFetcher(trace, privateMessage, signal);
                         imageUrl = await uploadLinuxDoReplyImage(
                           file,
                           {
                             queryClient,
-                            fetcher: withRequestBeforeSend(
-                              withDiagnosticFetcher(trace, reject401Fetcher),
-                              assertUploadOwner
-                            ),
+                            fetcher: withRequestBeforeSend(uploadFetcher, assertUploadOwner),
                             userAgent: linuxDoUserAgent(),
                             expectedIdentityKey: ticket.identityKey,
                             sessionEpoch: ticket.sessionEpoch,
@@ -362,9 +362,10 @@ export function useTopicReplyMedia(
                           },
                           {
                             kind: 'topic',
-                            privateMessage: editTarget?.isPrivateMessage ?? actionTopic.isPrivateMessage,
+                            privateMessage,
                             runAction: (action) =>
                               runLinuxDoRequest(action, trace, ticket, {
+                                uploadFetcher,
                                 replyTopic: actionTopic,
                                 ...(editTarget ? { editedReply: editTarget } : {}),
                                 beforeSend: assertUploadOwner,
@@ -473,6 +474,7 @@ export function useTopicReplyMedia(
       reject401Fetcher,
       fetcher,
       linuxDoUserAgent,
+      linuxDoFetcher,
       currentWritableTicket,
       beginMedia,
       notify,

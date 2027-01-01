@@ -41,12 +41,11 @@ export function ReadingProbe({
   gateway: ReadGateway;
   list: RefObject<FlashListRef<TopicListItem> | null>;
 }) {
-  const [command, setCommand] = useState<{ location?: TopicLocationTarget; id: number }>({ id: 1 });
+  const [command, setCommand] = useState(1);
   const reader = useMemo(() => createEmptyReaderData(), []);
   const session = useTopicSessionController({ notify: noop, topic: detail });
   const read = useTopicController({
     isSoleTopicRoute: () => true,
-    onReplyLocationResolved: () => undefined,
     onRetryIdentityStatus: () => undefined,
     focused: true,
     appActive: true,
@@ -57,8 +56,6 @@ export function ReadingProbe({
     requestReadVerification: unexpected,
     showYaohuoLogin: unexpected,
     readGateway: gateway,
-    location: command.location,
-    locationRequestId: command.id,
     topicSession: session
   });
   const { settings, theme } = useReaderThemeStyles(() => ({}));
@@ -74,9 +71,17 @@ export function ReadingProbe({
     onOpenTopic: noop,
     onOpenUser: noop
   });
-  const request = read.readingEntry.command?.kind === 'order' ? session.state.replyOrder : command.id;
+  const request = read.readingEntry.command?.kind === 'order' ? session.state.replyOrder : command;
   useLayoutEffect(() => {
-    observe?.({ read, session, command: request, locate: (location, id) => setCommand({ location, id }) });
+    observe?.({
+      read,
+      session,
+      command: request,
+      locate(location, id) {
+        setCommand(id);
+        void read.requestLocation(location);
+      }
+    });
   });
   const observed: Controller = {
     ...read,

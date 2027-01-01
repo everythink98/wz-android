@@ -1,6 +1,6 @@
 import { replaceComposerSelection } from '@/ui/composer/plainTextSelection';
 import { useNotificationReplyOperation } from './useNotificationReplyOperation';
-import { useCallback, useContext, useEffect, useRef, useState, type ComponentProps } from 'react';
+import { useContext, useEffect, useRef, useState, type ComponentProps } from 'react';
 import { AppDialog } from '@/ui/controls/appDialog';
 import { withPickedAttachmentCopies } from '@/platform/media/pickedAttachmentCopies';
 import { NavigationRouteContext, usePreventRemove, type NavigationAction } from '@react-navigation/native';
@@ -127,7 +127,8 @@ export function useNotificationConversationReply({
     uploading: replyUploading,
     uploadProgress: replyUploadProgress
   } = useNotificationReplyOperation(routeFocused ? replyScope : null);
-  const ownsEditor = useCallback(() => visit.isCurrent() && editorVisit.isCurrent(), [editorVisit, visit]);
+  const ownsEditor = () => visit.isCurrent() && editorVisit.isCurrent();
+  const ownsFocus = () => ownsEditor() && navigation.isFocused?.() !== false && focusManager.isFocused();
   const changeReplyContent = useVisitCallback(editorVisit, (content: string) => {
     if (currentBody.current.content === content) return;
     reply.cancelChangedDraft(content);
@@ -137,7 +138,7 @@ export function useNotificationConversationReply({
   useEffect(
     () =>
       subscribeBackground(() => {
-        reply.cancelConfirmation();
+        reply.cancel('confirming');
         reply.cancel('sending');
       }),
     [reply]
@@ -194,344 +195,254 @@ export function useNotificationConversationReply({
     if (action) navigation.dispatch(action);
     else void detailQuery.refetch();
   });
-  const submitReply = useCallback(
-    (snapshot?: ComposerSnapshot, settleSubmission?: ComposerSubmissionSettlement) => {
-      const submittedBody = currentBody.current;
-      const submittedContent = snapshot?.markdown ?? submittedBody.content;
-      if (
-        !ownsEditor() ||
-        navigation.isFocused?.() === false ||
-        !focusManager.isFocused() ||
-        reply.hasOperation() ||
-        !submittedContent.trim() ||
-        snapshot?.validationIssues.length ||
-        !detailQuery.data?.reply ||
-        detailQuery.data.reply.disabledReason
-      ) {
-        return;
-      }
-      if (!replyTargetKey) {
-        setReplyError('无法核对当前私信会话，请刷新后重试。');
-        return;
-      }
-      const submission = prepareForumReplySubmission(writes, replyTargetKey, submittedContent);
-      if (submission.phase === 'sending') return;
-      const send = (approval?: 'retry-confirmed') => {
-        if (!ownsEditor() || navigation.isFocused?.() === false || !focusManager.isFocused()) return Promise.resolve();
-        const run = reply.beginSend(visit, submission, approval);
-        if (!run) return Promise.resolve();
-        const { controller, dispatchState } = run;
-        setReplyError('');
-        setReplyStatus('');
-        return deliverForumReply(
-          run,
-          () =>
-            gateway.replyToConversation(replyItem, submittedContent, {
-              expectedIdentityKey: identityKey,
-              signal: controller.signal,
-              dispatchState,
-              expectedSessionEpoch: replySessionEpoch
-            }),
-          (error) => (isLinuxDoCloudflareError(error) ? 'verification-required' : undefined)
-        )
-          .then(async (decision) => {
-            if (!reply.owns(controller)) return;
-            if (!decision.accepted) {
-              if ('error' in decision) {
-                const { error, outcome } = decision;
-                if (linuxDoPrivateTopic && isRecord(error) && error.reason === 'private-topic-now-public')
-                  void detailQuery.refetch();
-                setReplyError(
-                  outcome === 'uncertain'
-                    ? `发送结果未确认，可能已发送，请先核对会话。${errorMessage(error)}`
-                    : errorMessage(error)
-                );
-                showDetailVerification(error);
-                return;
-              }
-              setReplyError(decision.message);
-              return;
-            }
-            reply.confirmed(controller);
-            const complete = () => {
-              if (!reply.owns(controller) || (!settleSubmission && currentBody.current !== submittedBody)) return false;
-              setBody({ content: '' });
-              setPendingUploadedImage(null);
-              setReplyStatus('');
-              setReplyDraft(null);
-              return true;
-            };
-            if (!reply.owns(controller)) return;
-            try {
-              if (settleSubmission) await settleSubmission(complete);
-              else complete();
-              if (!reply.owns(controller)) return;
-              if (decision.receipt.kind === 'enqueued') {
-                runtime.notify(decision.receipt.message);
-                return;
-              }
-              runtime.notify('回复已发送');
-              await refreshAfterNotificationWrite(
-                queryClient,
-                runtime,
-                { source: item.source, identityKey, sessionEpoch: replySessionEpoch },
-                detailQueryKey
-              );
-            } catch {
-              if (reply.owns(controller))
-                setReplyError(
-                  decision.receipt.kind === 'enqueued'
-                    ? '回复已提交审核，草稿暂未同步，请勿重复发送。'
-                    : '回复已发送，暂未同步，请刷新会话核对，勿重复发送。'
-                );
-            }
-          })
-          .finally(() => {
-            reply.finish(controller);
-          });
-      };
-      if (submission.phase !== 'uncertain') {
-        return send();
-      }
-      const confirmation = reply.beginConfirmation(visit, submittedContent);
+  function closeAndResume(action?: NavigationAction) {
+    const close = replyCloseRequest.current;
+    if (close) close(() => runAfterReplyClose(action));
+    else runAfterReplyClose(action);
+  }
+
+  function checkedReplyTarget() {
+    if (!ownsFocus() || detailQuery.data?.reply?.disabledReason) return;
+    if (!replyTargetKey) setReplyError('无法核对当前私信会话，请刷新后重试。');
+    return replyTargetKey;
+  }
+
+  function reportReplyFailure(error: unknown, uncertain = false) {
+    if (linuxDoPrivateTopic && isRecord(error) && error.reason === 'private-topic-now-public')
+      void detailQuery.refetch();
+    const message = errorMessage(error);
+    setReplyError(uncertain ? `发送结果未确认，可能已发送，请先核对会话。${message}` : message);
+    showDetailVerification(error);
+  }
+
+  async function submitReply(snapshot?: ComposerSnapshot, settleSubmission?: ComposerSubmissionSettlement) {
+    const submittedBody = currentBody.current;
+    const submittedContent = snapshot?.markdown ?? submittedBody.content;
+    if (!submittedContent.trim() || snapshot?.validationIssues.length || !detailQuery.data?.reply) return;
+    const target = checkedReplyTarget();
+    if (!target) return;
+    const submission = prepareForumReplySubmission(writes, target, submittedContent);
+    if (submission.phase === 'sending') return;
+    let approval: 'retry-confirmed' | undefined;
+    if (submission.phase === 'uncertain') {
+      const confirmation = reply.begin(visit, { phase: 'confirming', content: submittedContent });
       if (!confirmation) return;
-      const confirmCurrent = () => reply.consumeConfirmation(confirmation);
-      const dismissConfirmation = () => {
-        if (confirmCurrent()) confirmation.resolve();
-      };
-      AppDialog.show(
+      const choice = await AppDialog.choose(
         '私信可能已发送',
         '上次发送结果尚未确认，请先核对会话；仍要重发可能造成重复消息。',
         [
-          {
-            text: '取消',
-            style: 'cancel',
-            onPress: dismissConfirmation
-          },
-          {
-            text: '核对会话',
-            onPress: () => {
-              if (!confirmCurrent()) return;
-              if (replyCloseRequest.current) replyCloseRequest.current(runAfterReplyClose);
-              else runAfterReplyClose();
-              confirmation.resolve();
-            }
-          },
-          {
-            text: '仍要重发',
-            style: 'destructive',
-            onPress: () => {
-              if (confirmCurrent()) void send('retry-confirmed').then(confirmation.resolve, confirmation.reject);
-            }
-          }
+          { text: '核对会话', value: 'review' },
+          { text: '仍要重发', style: 'destructive', value: 'retry-confirmed' }
         ],
-        { onDismiss: dismissConfirmation, signal: confirmation.controller.signal }
+        { signal: confirmation.signal }
       );
-      return confirmation.promise;
-    },
-    [
-      visit,
-      ownsEditor,
-      detailQueryKey,
-      gateway,
-      identityKey,
-      item.source,
-      linuxDoPrivateTopic,
-      queryClient,
-      reply,
-      replyItem,
-      currentBody,
-      setBody,
-      replySessionEpoch,
-      replyTargetKey,
-      writes,
-      navigation,
-      detailQuery,
-      runtime,
-      showDetailVerification,
-      runAfterReplyClose
-    ]
-  );
-  const applyYaohuoUploadedImage = useCallback(
-    (markup: string, selection?: { start: number; end: number }) => {
-      const { content: next, cursor } = replaceComposerSelection(currentBody.current.content, selection, markup);
-      const maxLength = detailQuery.data?.reply?.maxLength;
-      if (maxLength && next.replace(/\r\n?/g, '\n').length > maxLength) {
-        setPendingUploadedImage(markup);
-        setReplyError('');
-        setReplyStatus(`图片已上传，正文超出 ${maxLength} 字暂未插入`);
-        return undefined;
+      if (!reply.owns(confirmation)) return;
+      reply.finish(confirmation);
+      if (!choice || !ownsFocus()) return;
+      if (choice === 'review') {
+        closeAndResume();
+        return;
       }
-      changeReplyContent(next);
-      setPendingUploadedImage(null);
+      approval = choice;
+    }
+    const controller = reply.begin(visit, { phase: 'sending' });
+    if (!controller) return;
+    try {
+      const run = submission.begin(approval);
+      if (!run) return;
       setReplyError('');
-      setReplyStatus('图片已插入草稿');
-      return { cursor };
-    },
-    [changeReplyContent, detailQuery.data?.reply?.maxLength, currentBody]
-  );
-  const insertPendingUploadedImage = useCallback(
-    (selection?: { start: number; end: number }) => {
-      if (!ownsEditor() || !pendingUploadedImage) return undefined;
-      return applyYaohuoUploadedImage(pendingUploadedImage, selection);
-    },
-    [applyYaohuoUploadedImage, pendingUploadedImage, ownsEditor]
-  );
+      setReplyStatus('');
+      const decision = await deliverForumReply(
+        run,
+        () =>
+          gateway.replyToConversation(replyItem, submittedContent, {
+            expectedIdentityKey: identityKey,
+            signal: controller.signal,
+            dispatchState: run.dispatchState,
+            expectedSessionEpoch: replySessionEpoch
+          }),
+        (error) => (isLinuxDoCloudflareError(error) ? 'verification-required' : undefined)
+      );
+      if (!reply.owns(controller)) return;
+      if (!decision.accepted) {
+        if ('error' in decision) reportReplyFailure(decision.error, decision.outcome === 'uncertain');
+        else setReplyError(decision.message);
+        return;
+      }
+      reply.confirmed(controller);
+      const complete = () => {
+        if (!reply.owns(controller) || (!settleSubmission && currentBody.current !== submittedBody)) return false;
+        setBody({ content: '' });
+        setPendingUploadedImage(null);
+        setReplyStatus('');
+        setReplyDraft(null);
+        return true;
+      };
+      try {
+        if (settleSubmission) await settleSubmission(complete);
+        else complete();
+        if (!reply.owns(controller)) return;
+        if (decision.receipt.kind === 'enqueued') {
+          runtime.notify(decision.receipt.message);
+          return;
+        }
+        runtime.notify('回复已发送');
+        await refreshAfterNotificationWrite(
+          queryClient,
+          runtime,
+          { source: item.source, identityKey, sessionEpoch: replySessionEpoch },
+          detailQueryKey
+        );
+      } catch {
+        if (reply.owns(controller))
+          setReplyError(
+            decision.receipt.kind === 'enqueued'
+              ? '回复已提交审核，草稿暂未同步，请勿重复发送。'
+              : '回复已发送，暂未同步，请刷新会话核对，勿重复发送。'
+          );
+      }
+    } finally {
+      reply.finish(controller);
+    }
+  }
+
+  function applyYaohuoUploadedImage(markup: string, selection?: { start: number; end: number }) {
+    const { content: next, cursor } = replaceComposerSelection(currentBody.current.content, selection, markup);
+    const maxLength = detailQuery.data?.reply?.maxLength;
+    if (maxLength && next.replace(/\r\n?/g, '\n').length > maxLength) {
+      setPendingUploadedImage(markup);
+      setReplyError('');
+      setReplyStatus(`图片已上传，正文超出 ${maxLength} 字暂未插入`);
+      return undefined;
+    }
+    changeReplyContent(next);
+    setPendingUploadedImage(null);
+    setReplyError('');
+    setReplyStatus('图片已插入草稿');
+    return { cursor };
+  }
+
+  function insertPendingUploadedImage(selection?: { start: number; end: number }) {
+    if (!ownsEditor() || !pendingUploadedImage) return undefined;
+    return applyYaohuoUploadedImage(pendingUploadedImage, selection);
+  }
+
   const dismissPendingUploadedImage = useVisitCallback(editorVisit, () => {
     setPendingUploadedImage(null);
     setReplyError('');
     setReplyStatus('');
   });
-  const uploadReplyImage = useCallback(
-    async (selection?: { start: number; end: number }) => {
-      const ownsFocus = () => ownsEditor() && (navigation.isFocused?.() ?? true) && focusManager.isFocused();
-      const replyFormat = detailQuery.data?.reply?.format;
-      const supportsImageUpload =
-        replyFormat === 'markdown' || (item.source === 'yaohuo' && replyFormat === 'plain-text');
-      if (
-        !ownsFocus() ||
-        reply.hasOperation() ||
-        Boolean(pendingUploadedImage) ||
-        !supportsImageUpload ||
-        detailQuery.data?.reply?.disabledReason
-      ) {
-        return undefined;
-      }
-      if (!replyTargetKey) {
-        setReplyError('无法核对当前私信会话，请刷新后重试。');
-        return undefined;
-      }
-      const originalBody = currentBody.current;
-      const controller = reply.beginUpload(visit);
-      if (!controller) return undefined;
-      const receipt = createUploadReceiptAttempt(writes, replyTargetKey);
-      const ownsReceipt = () => currentEpoch.current === replySessionEpoch;
-      const stopRoute = navigation.addListener?.('blur', () => controller.abort());
-      const stopPreparing = subscribeBackground(() => controller.abort());
-      setReplyError('');
-      setReplyStatus('');
-      try {
-        const bed = receipt.needsReview
-          ? await confirmUploadRetry(item.source === 'yaohuo', controller.signal)
-          : 'auto';
-        if (!bed) return undefined;
-        if (controller.signal.aborted || !ownsFocus()) return undefined;
-        const ticket = await withAbortableTimeout(() => runtime.composer.ensureWritableSession(item.source), {
-          signal: controller.signal
-        });
-        let nodeImageGeneration: number | undefined;
-        const assertCurrent = () => {
-          if (
-            !reply.owns(controller) ||
-            ticket.source !== item.source ||
-            ticket.identityKey !== identityKey ||
-            ticket.sessionEpoch !== replySessionEpoch ||
-            !runtime.composer.isWritableSessionTicketCurrent(ticket)
-          ) {
-            const error = new Error('账号状态已变化');
-            error.name = 'AbortError';
-            throw error;
-          }
-          if (nodeImageGeneration !== undefined && nodeImageGeneration !== currentNodeImageApiKeyGeneration()) {
-            throw Object.assign(new Error('NodeImage 凭据已变化'), { reason: 'stale' });
-          }
-        };
-        assertCurrent();
-        if (!ownsFocus()) return undefined;
-        let nodeImageApiKey: string | undefined;
-        if (item.source === 'nodeseek') {
-          nodeImageApiKey =
-            (await withAbortableTimeout(() => runtime.composer.ensureNodeImageApiKey(), {
-              signal: controller.signal
-            })) || undefined;
-          assertCurrent();
-          nodeImageGeneration = currentNodeImageApiKeyGeneration();
-          if (!nodeImageApiKey) {
-            throw new Error(NODEIMAGE_API_KEY_UNAVAILABLE_MESSAGE);
-          }
-        }
-        if (!ownsFocus()) return undefined;
-        stopPreparing();
-        return await withPickedAttachmentCopies(
-          { type: 'image/*', signal: controller.signal, maxFiles: 1, maxBytes: MAX_REPLY_IMAGE_UPLOAD_BYTES },
-          async (picked) => {
-            assertCurrent();
-            if (!ownsFocus() || picked.canceled || !picked.assets?.[0]) return undefined;
-            const file = normalizeReplyImageAsset(picked.assets[0]);
-            const stopSending = subscribeBackground(() => controller.abort());
-            return receipt
-              .transfer(controller.signal, ownsReceipt, async (dispatchState) => {
-                const result = await gateway.uploadReplyImage(item.source, {
-                  queryClient,
-                  expectedIdentityKey: identityKey,
-                  expectedSessionEpoch: replySessionEpoch,
-                  ...(item.source === 'linuxdo' && item.target.type === 'private-conversation'
-                    ? { privateConversationId: item.target.conversationId }
-                    : {}),
-                  file,
-                  nodeImageApiKey,
-                  ...(item.source === 'yaohuo' ? { yaohuoBed: bed } : {}),
-                  beforeSend: assertCurrent,
-                  dispatchState,
-                  onProgress: (progress) => reply.reportUploadProgress(controller, progress),
-                  signal: controller.signal
-                });
-                assertCurrent();
-                receipt.confirm();
-                if (item.source === 'yaohuo') {
-                  if (currentBody.current !== originalBody) {
-                    setPendingUploadedImage(result.markup);
-                    setReplyStatus('图片已上传，正文已变化暂未插入');
-                    return undefined;
-                  }
-                  return applyYaohuoUploadedImage(result.markup, selection);
-                }
-                return result.markup;
-              })
-              .finally(stopSending);
-          }
-        );
-      } catch (error) {
+  async function uploadReplyImage(selection?: { start: number; end: number }) {
+    const replyFormat = detailQuery.data?.reply?.format;
+    const supportsImageUpload =
+      replyFormat === 'markdown' || (item.source === 'yaohuo' && replyFormat === 'plain-text');
+    if (pendingUploadedImage || !supportsImageUpload) return;
+    const target = checkedReplyTarget();
+    if (!target) return;
+    const originalBody = currentBody.current;
+    const controller = reply.begin(visit, { phase: 'uploading' });
+    if (!controller) return undefined;
+    const receipt = createUploadReceiptAttempt(writes, target);
+    const ownsReceipt = () => currentEpoch.current === replySessionEpoch;
+    const stopRoute = navigation.addListener?.('blur', () => controller.abort());
+    const stopPreparing = subscribeBackground(() => controller.abort());
+    setReplyError('');
+    setReplyStatus('');
+    try {
+      const bed = receipt.needsReview ? await confirmUploadRetry(item.source === 'yaohuo', controller.signal) : 'auto';
+      if (!bed) return undefined;
+      if (controller.signal.aborted || !ownsFocus()) return undefined;
+      const ticket = await withAbortableTimeout(() => runtime.composer.ensureWritableSession(item.source), {
+        signal: controller.signal
+      });
+      let nodeImageGeneration: number | undefined;
+      const assertCurrent = () => {
         if (
           !reply.owns(controller) ||
-          error instanceof RequestCanceledError ||
-          (error instanceof Error && error.name === 'AbortError')
-        )
-          return undefined;
-        if (linuxDoPrivateTopic && isRecord(error) && error.reason === 'private-topic-now-public')
-          void detailQuery.refetch();
-        showDetailVerification(error);
-        setReplyError(errorMessage(error));
-        return undefined;
-      } finally {
-        stopPreparing();
-        stopRoute?.();
-        reply.finish(controller);
+          ticket.source !== item.source ||
+          ticket.identityKey !== identityKey ||
+          ticket.sessionEpoch !== replySessionEpoch ||
+          !runtime.composer.isWritableSessionTicketCurrent(ticket)
+        ) {
+          const error = new Error('账号状态已变化');
+          error.name = 'AbortError';
+          throw error;
+        }
+        if (nodeImageGeneration !== undefined && nodeImageGeneration !== currentNodeImageApiKeyGeneration()) {
+          throw Object.assign(new Error('NodeImage 凭据已变化'), { reason: 'stale' });
+        }
+      };
+      assertCurrent();
+      if (!ownsFocus()) return undefined;
+      let nodeImageApiKey: string | undefined;
+      if (item.source === 'nodeseek') {
+        nodeImageApiKey =
+          (await withAbortableTimeout(() => runtime.composer.ensureNodeImageApiKey(), {
+            signal: controller.signal
+          })) || undefined;
+        assertCurrent();
+        nodeImageGeneration = currentNodeImageApiKeyGeneration();
+        if (!nodeImageApiKey) {
+          throw new Error(NODEIMAGE_API_KEY_UNAVAILABLE_MESSAGE);
+        }
       }
-    },
-    [
-      applyYaohuoUploadedImage,
-      currentBody,
-      currentEpoch,
-      detailQuery,
-      gateway,
-      identityKey,
-      item.source,
-      item.target,
-      linuxDoPrivateTopic,
-      runtime.composer,
-      reply,
-      writes,
-      pendingUploadedImage,
-      queryClient,
-      replyTargetKey,
-      ownsEditor,
-      navigation,
-      visit,
-      showDetailVerification,
-      replySessionEpoch
-    ]
-  );
+      if (!ownsFocus()) return undefined;
+      stopPreparing();
+      return await withPickedAttachmentCopies(
+        { type: 'image/*', signal: controller.signal, maxFiles: 1, maxBytes: MAX_REPLY_IMAGE_UPLOAD_BYTES },
+        async (picked) => {
+          assertCurrent();
+          if (!ownsFocus() || picked.canceled || !picked.assets?.[0]) return undefined;
+          const file = normalizeReplyImageAsset(picked.assets[0]);
+          const stopSending = subscribeBackground(() => controller.abort());
+          return receipt
+            .transfer(controller.signal, ownsReceipt, async (dispatchState) => {
+              const result = await gateway.uploadReplyImage(item.source, {
+                queryClient,
+                expectedIdentityKey: identityKey,
+                expectedSessionEpoch: replySessionEpoch,
+                ...(item.source === 'linuxdo' && item.target.type === 'private-conversation'
+                  ? { privateConversationId: item.target.conversationId }
+                  : {}),
+                file,
+                nodeImageApiKey,
+                ...(item.source === 'yaohuo' ? { yaohuoBed: bed } : {}),
+                beforeSend: assertCurrent,
+                dispatchState,
+                onProgress: (progress) => reply.reportUploadProgress(controller, progress),
+                signal: controller.signal
+              });
+              assertCurrent();
+              receipt.confirm();
+              if (item.source === 'yaohuo') {
+                if (currentBody.current !== originalBody) {
+                  setPendingUploadedImage(result.markup);
+                  setReplyStatus('图片已上传，正文已变化暂未插入');
+                  return undefined;
+                }
+                return applyYaohuoUploadedImage(result.markup, selection);
+              }
+              return result.markup;
+            })
+            .finally(stopSending);
+        }
+      );
+    } catch (error) {
+      if (
+        !reply.owns(controller) ||
+        error instanceof RequestCanceledError ||
+        (error instanceof Error && error.name === 'AbortError')
+      )
+        return undefined;
+      reportReplyFailure(error);
+      return undefined;
+    } finally {
+      stopPreparing();
+      stopRoute?.();
+      reply.finish(controller);
+    }
+  }
+
   const replyProps = {
     replyBusy,
     replyUploading,
@@ -560,7 +471,7 @@ export function useNotificationConversationReply({
     },
     onReplyClose: () => {
       if (!editorVisit.isCurrent()) return;
-      reply.cancelConfirmation();
+      reply.cancel('confirming');
       setReplyStatus('');
       setReplyDraft(currentBody.current.content || pendingUploadedImage ? collapsedDraft : null);
     },
@@ -583,10 +494,7 @@ export function useNotificationConversationReply({
         onRemove={(action) => {
           const receipt = notificationOpenReceipt(action);
           if (receipt) return runtime.notificationOpen.blocked(receipt);
-          const close = replyCloseRequest.current;
-          const resume = () => runAfterReplyClose(action);
-          if (close) close(resume);
-          else resume();
+          closeAndResume(action);
         }}
       />
     ) : null;

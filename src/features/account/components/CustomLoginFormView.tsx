@@ -19,6 +19,7 @@ import {
 } from 'lucide-react-native';
 import {
   canSubmitCustomLoginForm,
+  accountAwaitingChoice,
   getCustomLoginInlineProvider,
   getCustomLoginPrimaryButtonLabel,
   type CustomLoginState,
@@ -194,10 +195,7 @@ export function CustomLoginFormView({
     accountValue.trim().length > 0 &&
     secretValue.length > 0;
 
-  const ambiguousUser =
-    state.phase === 'custom_form' && state.lastOutcome?.kind === 'ambiguous-baseline-account'
-      ? state.lastOutcome.actualUser
-      : undefined;
+  const ambiguousUser = accountAwaitingChoice(state);
 
   const handlePrimarySubmit = () => {
     if (!canPressSubmit) return;

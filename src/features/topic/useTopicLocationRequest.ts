@@ -3,7 +3,7 @@ import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
 import { findReadingResumeReply } from '@/domain/forum/discourseReading';
 import { findReplyLocation } from '@/domain/forum/replyLocation';
 import { replyKey } from '@/domain/forum/feed';
-import { resolveTopicLocation, topicLocationForReply } from '@/domain/forum/topicLocation';
+import { resolveTopicLocation } from '@/domain/forum/topicLocation';
 import type { ReadResumeOutcome } from '@/domain/session/sessionContracts';
 import type {
   ReadingAnchor,
@@ -22,7 +22,7 @@ export type EntryChoice =
   | { location?: TopicLocationTarget; waitFor?: 'window' | 'viewport' }
   | { anchor: ReadingAnchor; waitFor: 'window' | 'viewport' };
 export type PositionCommand =
-  | { kind: 'manual' | 'entry'; location: TopicLocationTarget }
+  | { kind: 'manual' | 'entry' | 'receipt'; location: TopicLocationTarget }
   | { kind: 'resume'; location: TopicLocationTarget; anchor: ReadingAnchor }
   | { kind: 'refresh'; location: TopicLocationTarget; anchor: RefreshAnchor }
   | { kind: 'order' };
@@ -33,13 +33,14 @@ export type LocationRecovery = {
   defer: (present: () => void) => void;
 };
 type Options = {
-  input: string;
+  input: { scope: string; entry?: string };
   session: ReturnType<typeof useTopicReplyView>;
   active: boolean;
   focused: boolean;
   ownsVisit: () => boolean;
   detail: TopicDetail | null;
   replies: readonly Reply[];
+  firstWindowReady: boolean;
   choose: () => EntryChoice | undefined;
   load: (target: ReplyLocationTarget, recovery: LocationRecovery) => Promise<ReadResumeOutcome>;
 };
@@ -60,7 +61,7 @@ type Position = Pick<Options, 'input'> &
   Pick<EntryChoice, 'waitFor'> & {
     command?: PositionCommand;
     opened?: Extract<TopicLocationTarget, { kind: 'opening' }>;
-    phase: 'choose' | 'requested' | 'loading' | 'verifying' | 'positioning' | 'finished';
+    phase: 'choose' | 'requested' | 'loading' | 'verifying' | 'positioning' | 'unresolved' | 'finished';
     present?: () => void;
   };
 function destination(state: Position) {
@@ -68,6 +69,16 @@ function destination(state: Position) {
 }
 function finished({ input }: Position): Position {
   return { input, phase: 'finished' };
+}
+function positionForVisit(saved: Position | undefined, input: Options['input']): Position {
+  if (saved && saved.input.entry === input.entry) {
+    if (saved.input.scope === input.scope) return saved;
+    // Account confirmation can supply a new implicit anchor or unblock an
+    // outstanding deep link. It cannot replay a consumed route destination.
+    if (input.entry && saved.phase !== 'choose' && saved.phase !== 'unresolved' && saved.command?.kind !== 'entry')
+      return { input, phase: 'finished' };
+  }
+  return { input, phase: 'choose' };
 }
 function requeue(state: Position): Position {
   const { command } = state;
@@ -119,7 +130,7 @@ function positionStore(changed: () => void, clearFilters: () => void) {
     if (command !== current?.command || current?.input !== next.input) {
       // A new jump to the same floor can still reuse the in-flight query.
       retirePositionRead(false);
-      if (command?.kind === 'manual' || command?.kind === 'entry') clearFilters();
+      if (command?.kind === 'manual' || command?.kind === 'entry' || command?.kind === 'receipt') clearFilters();
     }
     current = next;
     changed();
@@ -212,9 +223,9 @@ export function useTopicLocationRequest(options: Options) {
     state: view,
     commands: { position: owner }
   } = session;
-  const visit = useScopedVisit(active ? input + view.replyOrder : null);
+  const visit = useScopedVisit(active ? input.scope + view.replyOrder : null);
   const saved = owner.get();
-  let state: Position = saved?.input === input ? saved : { input, phase: 'choose' };
+  let state = positionForVisit(saved, input);
   if (state.phase === 'choose') {
     const choice = choose();
     if (choice) state = enter(state, choice, detail, saved);
@@ -252,7 +263,7 @@ export function useTopicLocationRequest(options: Options) {
           owner.set({ ...latest, phase: 'verifying' });
           break;
         default:
-          owner.set(finished(latest));
+          owner.set(latest.command?.kind === 'entry' ? { input, phase: 'unresolved' } : finished(latest));
       }
     }
     const result = await load(target, {
@@ -296,19 +307,25 @@ export function useTopicLocationRequest(options: Options) {
     present();
   }, [owner, command, present]);
 
-  async function requestReplyLocation(target: ReplyLocationTarget): Promise<ReplyLocationRequestOutcome> {
-    if (!detail || !visit.isCurrent() || !ownsVisit()) return 'stale';
-    owner.interact();
-    const location = topicLocationForReply(detail.source, target, detail);
-    const next: Position = { input, phase: 'positioning', command: { kind: 'manual', location } };
-    if (location.kind === 'reply') return read(next, location.target);
+  async function jump(to: TopicLocationTarget, kind: 'manual' | 'receipt'): Promise<ReplyLocationRequestOutcome> {
+    if (!detail || !ownsVisit()) return 'stale';
+    if (kind === 'manual') owner.interact();
+    const location = resolveTopicLocation(detail, to)!;
+    // A replacement jump must not uncover an unfinished reading entry.
+    const next: Position = { input, phase: 'positioning', command: { kind, location }, waitFor: owner.get()?.waitFor };
+    if (location.kind === 'reply') {
+      if (kind === 'manual') return read(next, location.target);
+      // Resolve against the window just published by the write, after React
+      // has switched the reader to it. The old render can still show another page.
+      next.phase = 'requested';
+    }
     owner.set(next);
     return 'window-ready';
   }
 
-  const manual = useCommittedRef(requestReplyLocation);
-  const request = useCallback(
-    (target: ReplyLocationTarget) => (visit.isCurrent() ? manual.current(target) : Promise.resolve('stale' as const)),
+  const manual = useCommittedRef(jump);
+  const requestLocation = useCallback(
+    (to: TopicLocationTarget) => (visit.isCurrent() ? manual.current(to, 'manual') : Promise.resolve('stale' as const)),
     [visit, manual]
   );
   // On re-entry the previous projection may still contain the right key at
@@ -317,6 +334,7 @@ export function useTopicLocationRequest(options: Options) {
   const ready = phase !== 'choose' && accepted;
   const canResolveTarget =
     ready &&
+    (command?.kind !== 'order' || options.firstWindowReady) &&
     (waitFor !== 'window' || phase === 'positioning') &&
     (!anchor || view.filters.commentQuery === view.debouncedCommentQuery);
   // Only a confirmed resume window can tell us which row replaces a missing floor.
@@ -335,7 +353,8 @@ export function useTopicLocationRequest(options: Options) {
       failed: () => finish()
     },
     target,
-    requestReplyLocation: request,
+    requestLocation,
+    locateCreatedReply: (target: ReplyLocationTarget) => void jump({ kind: 'reply', target }, 'receipt'),
     restoreRefreshPosition(anchor: RefreshAnchor) {
       const current = owner.get();
       if (!current || !visit.isCurrent() || !ownsVisit()) return;

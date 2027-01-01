@@ -34,6 +34,7 @@ import { createEmptyReaderData } from '@/domain/reader/readerData';
 import { projectContentSourcePreferences } from '@/domain/reader/contentSourcePreferences';
 import { FeedRoute, FeedRouteRuntimeProvider, type FeedRouteRuntimeValue } from '@/features/feed/FeedRoute';
 import { useFeedController } from '@/features/feed/useFeedController';
+import { createTestFeedGateway, defaultControllerSources } from '../feed/feedGatewayFixture';
 import { LibraryRoute } from '@/features/library/LibraryRoute';
 import { LibraryRouteRuntimeProvider, type LibraryRouteRuntimeValue } from '@/features/library/LibraryRouteRuntime';
 import { useReaderDataActionsController } from '@/features/library/useReaderDataActionsController';
@@ -708,23 +709,40 @@ describe('content-source management navigation', () => {
     );
 
     it('discards a slow automatic refresh when the reader starts scrolling and keeps the original cursor', async () => {
-      const delayed = Promise.withResolvers<FeedResponse>();
-      const getFeed = jest
-        .fn<ReadGateway['getFeed']>()
-        .mockResolvedValueOnce({ items: [first], errors: {}, hasMore: true, nextPage: 2, nextCursor: 'old' })
+      const page = (id: number, title: string, more_topics_url?: string) =>
+        Response.json({
+          topic_list: { topics: [{ id, title, created_at: '2026-10-10T12:00:00Z', posts_count: 1 }], more_topics_url }
+        });
+      const delayed = Promise.withResolvers<Response>();
+      // Delay the provider so the aggregate still decides whether to accept
+      // the replacement. A nonsequential cursor distinguishes it from page 2.
+      const fetchPage = jest
+        .fn<(page: string | null) => Promise<Response>>()
+        .mockResolvedValueOnce(page(42, first.title, '/latest?page=7'))
         .mockReturnValueOnce(delayed.promise)
-        .mockResolvedValue({ ...emptyFeed, items: [second] });
-      const view = await openHome(getFeed);
+        .mockResolvedValueOnce(page(43, second.title));
+      const gateway = createTestFeedGateway(async (url) => {
+        const params = new URL(url).searchParams;
+        return params.has('order') ? fetchPage(params.get('page')) : Response.json({ topic_list: { topics: [] } });
+      });
+      const runtime = {
+        ...feedRuntime,
+        enabledSources: defaultControllerSources,
+        account: { ...feedRuntime.account, readGateway: gateway }
+      };
+      const view = await render(<Navigator feedRuntimeValue={runtime} queryClient={client} />);
+      await view.findByText(first.title);
       await backgroundFor(31 * minute);
-      expect(getFeed).toHaveBeenCalledTimes(2);
+      expect(fetchPage).toHaveBeenCalledTimes(2);
       expect(view.getByText(first.title)).toBeTruthy();
       mockFeedOffset = 120;
-      await act(() => delayed.resolve({ ...emptyFeed, items: [latest] }));
+      await act(() => delayed.resolve(page(44, latest.title)));
       await waitFor(() => expect(client.isFetching()).toBe(0));
       expect(view.queryByText(latest.title)).toBeNull();
+      expect(view.getByText(first.title)).toBeTruthy();
       await actAndWait(() => mockFeedLoadMoreCallbacks.at(-1)!());
-      expect(getFeed.mock.calls[2][0]).toMatchObject({ page: 2, cursor: 'old' });
-      await waitFor(() => expect(view.getByText(second.title)).toBeTruthy());
+      expect(fetchPage).toHaveBeenNthCalledWith(3, '7');
+      await view.findByText(second.title);
     });
 
     it('releases the old list and a failed first read after five minutes off screen', async () => {

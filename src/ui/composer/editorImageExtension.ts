@@ -1,10 +1,11 @@
 import { InlineContext, parser as markdownParser } from '@lezer/markdown';
-import type { MarkdownLexerConfiguration, MarkdownTokenizer } from '@tiptap/core';
+import type { MarkdownExtensionOptions } from '@tiptap/markdown';
 import { Image } from '@tiptap/extension-image';
 import { NodeSelection, Plugin, TextSelection } from '@tiptap/pm/state';
 import type { EditorRuntimeDocument } from './editorRuntimeDocument';
 import { markdownLink } from './markdownLink';
 
+type Lexer = Pick<InstanceType<NonNullable<MarkdownExtensionOptions['marked']>['Lexer']>, 'inlineTokens' | 'state'>;
 const linkedImageStart = '[![';
 const firstLinkParser = markdownParser.configure({
   parseInline: [
@@ -27,16 +28,16 @@ const firstLinkParser = markdownParser.configure({
   ]
 });
 
-function imageLabel(source: string) {
+function inlineLabel(source: string, kind: 'Image' | 'Link') {
   const [first] = firstLinkParser.parseInline(source, 0);
   if (!first || first.from !== 0) return;
-  const image = markdownParser.parse(source.slice(0, first.to)).topNode.firstChild?.firstChild;
-  if (image?.name !== 'Image') return;
-  const end = image.getChildren('LinkMark')[1];
-  if (end) return { alt: source.slice(2, end.from), destination: end.to };
+  const node = markdownParser.parse(source.slice(0, first.to)).topNode.firstChild?.firstChild;
+  if (node?.name !== kind) return;
+  const [start, end] = node.getChildren('LinkMark');
+  if (start && end) return { text: source.slice(start.to, end.from), destination: end.to };
 }
 
-function inlineTarget(source: string, label: '[]' | '![]', lexer: MarkdownLexerConfiguration) {
+function inlineTarget(source: string, label: '[]' | '![]', lexer: Lexer) {
   if (!source.startsWith('(')) return;
   // Lezer treats escaped angle brackets as delimiters. Mask escape pairs
   // only inside this destination for offsets. Marked reads the original text.
@@ -53,32 +54,40 @@ function plainImageLabel(alt?: string | null) {
   return (alt ?? '').replace(/[[\]]/g, '\\$&');
 }
 
-// Marked 17 unescapes the outer label before parsing the image and
-// cannot nest another pair of brackets inside it. Parse both destinations
-// independently, leaving the image description in its original Markdown.
-export const linkedImageTokenizer: MarkdownTokenizer = {
-  name: 'link',
-  level: 'inline',
-  start: linkedImageStart,
-  tokenize(source, _tokens, lexer) {
-    if (!source.startsWith(linkedImageStart)) return;
+// Marked unescapes the outer label before parsing an image, and can end a
+// code span at a longer backtick run. Let Lezer delimit these labels and
+// keep Marked in charge of the destinations, titles and inline formatting.
+export function readComposerLink(this: { lexer: Lexer }, source: string) {
+  const { lexer } = this;
+  if (source[0] !== '[' || lexer.state.inLink) return;
+  let text: string;
+  let image;
+  if (source.startsWith(linkedImageStart)) {
     const inner = source.slice(1);
-    const image = imageLabel(inner);
-    if (!image) return;
-    const picture = inlineTarget(inner.slice(image.destination), '![]', lexer);
-    if (picture?.type !== 'image' || !picture.raw) return;
-    const label = inner.slice(0, picture.raw.length + image.alt.length);
-    if (inner[label.length] !== ']') return;
-    const link = inlineTarget(inner.slice(label.length + 1), '[]', lexer);
-    if (link?.type !== 'link' || !link.raw) return;
-    return {
-      ...link,
-      raw: source.slice(0, label.length + link.raw.length),
-      text: label,
-      tokens: [{ ...picture, raw: label, altMarkdown: image.alt, text: image.alt.replace(/\\([[\]])/g, '$1') }]
-    };
+    const label = inlineLabel(inner, 'Image');
+    if (!label) return;
+    const picture = inlineTarget(inner.slice(label.destination), '![]', lexer);
+    if (picture?.type !== 'image') return;
+    text = inner.slice(0, picture.raw.length + label.text.length);
+    if (inner[text.length] !== ']') return;
+    image = { ...picture, raw: text, altMarkdown: label.text, text: label.text.replace(/\\([[\]])/g, '$1') };
+  } else {
+    // Only probe the current label, never scan the rest of a long draft.
+    if (!/^\[[^[\]`]*`/.test(source)) return;
+    const label = inlineLabel(source, 'Link');
+    if (!label?.text.includes('``')) return;
+    text = label.text;
   }
-};
+  const link = inlineTarget(source.slice(text.length + 2), '[]', lexer);
+  if (link?.type !== 'link') return;
+  lexer.state.inLink = true;
+  try {
+    const tokens = image ? [image] : lexer.inlineTokens(text);
+    return { ...link, raw: source.slice(0, text.length + link.raw.length), text, tokens };
+  } finally {
+    lexer.state.inLink = false;
+  }
+}
 
 export function createComposerImage(runtimeDocument: EditorRuntimeDocument) {
   return Image.extend({
@@ -95,7 +104,7 @@ export function createComposerImage(runtimeDocument: EditorRuntimeDocument) {
       if (!token.raw || Array.isArray(image) || !('type' in image) || image.type !== 'image') return image;
       // Store source syntax only when the plain alt loses information, such
       // as a nested link, code span or a literal backslash before a bracket.
-      const altMarkdown = token.altMarkdown ?? imageLabel(token.raw)?.alt;
+      const altMarkdown = token.altMarkdown ?? inlineLabel(token.raw, 'Image')?.text;
       if (altMarkdown !== undefined && altMarkdown !== plainImageLabel(token.text))
         image.attrs = { ...image.attrs, altMarkdown };
       return image;

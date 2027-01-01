@@ -1,0 +1,82 @@
+diff --git a/node_modules/@tiptap/extension-list/dist/index.cjs b/node_modules/@tiptap/extension-list/dist/index.cjs
+index 283575c..ec05f03 100644
+--- a/node_modules/@tiptap/extension-list/dist/index.cjs
++++ b/node_modules/@tiptap/extension-list/dist/index.cjs
+@@ -793,7 +793,7 @@ function splitItemContent(contentLines) {
+ 			blockLines.push(line);
+ 			return;
+ 		}
+-		if (paragraphLines.length > 0 && isBlockContentLine(line)) {
++		if (paragraphLines.length > 0 ? isBlockContentLine(line) : PARAGRAPH_INTERRUPTERS.codeFence.test(line)) {
+ 			reachedBlockBoundary = true;
+ 			blockLines.push(line);
+ 			return;
+@@ -832,7 +832,8 @@ function collectOrderedListItems(lines) {
+ 		let sawBlankLine = false;
+ 		while (nextLineIndex < lines.length) {
+ 			const nextLine = lines[nextLineIndex];
+-			if (nextLine.match(ORDERED_LIST_ITEM_REGEX)) break;
++			const nextItem = nextLine.match(ORDERED_LIST_ITEM_REGEX);
++			if (nextItem && nextItem[1].length <= indentLevel) break;
+ 			if (nextLine.trim() === "") {
+ 				itemLines.push(nextLine);
+ 				itemContentLines.push("");
+@@ -840,7 +841,7 @@ function collectOrderedListItems(lines) {
+ 				nextLineIndex += 1;
+ 			} else if (nextLine.match(INDENTED_LINE_REGEX)) {
+ 				const leadingWhitespace = nextLine.length - nextLine.trimStart().length;
+-				const contentIndent = indentLevel + marker.length + 1;
++				const contentIndent = line.length - content.length;
+ 				itemLines.push(nextLine);
+ 				itemContentLines.push(nextLine.slice(Math.min(leadingWhitespace, contentIndent)));
+ 				nextLineIndex += 1;
+@@ -915,7 +916,7 @@ function buildNestedStructure(items, baseIndent, lexer) {
+ 			const { paragraphLines, blockLines } = splitItemContent(item.contentLines);
+ 			const mainText = paragraphLines.join("\n").trim();
+ 			const tokens = [];
+-			if (mainText) tokens.push({
++			tokens.push({
+ 				type: "paragraph",
+ 				raw: mainText,
+ 				tokens: lexer.inlineTokens(mainText)
+diff --git a/node_modules/@tiptap/extension-list/dist/index.js b/node_modules/@tiptap/extension-list/dist/index.js
+index 1fa29e7..0d8447b 100644
+--- a/node_modules/@tiptap/extension-list/dist/index.js
++++ b/node_modules/@tiptap/extension-list/dist/index.js
+@@ -781,7 +781,7 @@ function splitItemContent(contentLines) {
+ 			blockLines.push(line);
+ 			return;
+ 		}
+-		if (paragraphLines.length > 0 && isBlockContentLine(line)) {
++		if (paragraphLines.length > 0 ? isBlockContentLine(line) : PARAGRAPH_INTERRUPTERS.codeFence.test(line)) {
+ 			reachedBlockBoundary = true;
+ 			blockLines.push(line);
+ 			return;
+@@ -820,7 +820,8 @@ function collectOrderedListItems(lines) {
+ 		let sawBlankLine = false;
+ 		while (nextLineIndex < lines.length) {
+ 			const nextLine = lines[nextLineIndex];
+-			if (nextLine.match(ORDERED_LIST_ITEM_REGEX)) break;
++			const nextItem = nextLine.match(ORDERED_LIST_ITEM_REGEX);
++			if (nextItem && nextItem[1].length <= indentLevel) break;
+ 			if (nextLine.trim() === "") {
+ 				itemLines.push(nextLine);
+ 				itemContentLines.push("");
+@@ -828,7 +829,7 @@ function collectOrderedListItems(lines) {
+ 				nextLineIndex += 1;
+ 			} else if (nextLine.match(INDENTED_LINE_REGEX)) {
+ 				const leadingWhitespace = nextLine.length - nextLine.trimStart().length;
+-				const contentIndent = indentLevel + marker.length + 1;
++				const contentIndent = line.length - content.length;
+ 				itemLines.push(nextLine);
+ 				itemContentLines.push(nextLine.slice(Math.min(leadingWhitespace, contentIndent)));
+ 				nextLineIndex += 1;
+@@ -903,7 +904,7 @@ function buildNestedStructure(items, baseIndent, lexer) {
+ 			const { paragraphLines, blockLines } = splitItemContent(item.contentLines);
+ 			const mainText = paragraphLines.join("\n").trim();
+ 			const tokens = [];
+-			if (mainText) tokens.push({
++			tokens.push({
+ 				type: "paragraph",
+ 				raw: mainText,
+ 				tokens: lexer.inlineTokens(mainText)

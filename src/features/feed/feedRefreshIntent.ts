@@ -1,10 +1,8 @@
 import type { FeedResponse, Source } from '@/domain/forum/models';
-import type { TopicListItemStateIndex } from '@/domain/forum/topicListItemState';
 
 type Origin = 'pull' | 'foreground' | { retry: Source };
 export type FeedAnchor = { key: string; offset: number };
-type PageReading = { page: FeedResponse; reading: TopicListItemStateIndex['reading'] };
-type Request = { origin: Origin; anchor?: FeedAnchor; original?: PageReading };
+type Request = { origin: Origin; anchor?: FeedAnchor };
 type Focus = { phase: 'visible' | 'due' } | { phase: 'away'; since: number };
 
 export function createFeedRefreshIntent() {
@@ -12,19 +10,10 @@ export function createFeedRefreshIntent() {
   let landing: { anchor: FeedAnchor; page: FeedResponse } | undefined;
   let focus: Focus = { phase: 'visible' };
   return {
-    begin(origin: Origin = 'pull', original?: PageReading) {
+    begin(origin: Origin = 'pull') {
       landing = undefined;
-      pending = { origin, original };
+      pending = { origin };
       return pending;
-    },
-    // A refresh can publish server reading evidence before it delivers the
-    // replacement. Keep the old page's evidence even if the user changes
-    // filter mid-request. Local history and favorites stay live.
-    filterIndex(page: FeedResponse | undefined, current: TopicListItemStateIndex) {
-      const original = pending?.original;
-      return original && original.page === page && original.reading !== current.reading
-        ? { ...current, reading: original.reading }
-        : current;
     },
     owns: (request: Request) => request === pending,
     preserve(anchor: FeedAnchor) {

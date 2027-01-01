@@ -295,6 +295,7 @@ export function TopicSubmissionFixture({
       ),
     isWritableSessionTicketCurrent: (ticket) => validateWritableSessionTicket(ticket, account.snapshot),
     fetcher: transport.fetcher,
+    getReadRouteSignal: async () => new AbortController().signal,
     getNodeSeekUserAgent: () => 'composer-proof',
     notify: setNotice,
     onSessionExpired: () => {},

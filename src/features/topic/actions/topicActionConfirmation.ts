@@ -11,20 +11,7 @@ export function confirmTopicAction(
   style: DialogButton['style'] = 'destructive'
 ) {
   if (!signal) return onCancel?.();
-  // Each dialog settles one decision and its diagnostic. The mutation handles competing dialogs.
-  let pending = true;
-  const settle = (action?: () => void) => {
-    if (!pending) return;
-    pending = false;
-    action?.();
-  };
-  const cancel = () => settle(onCancel);
-  AppDialog.confirm(
-    title,
-    message,
-    { text: confirmLabel, style, onPress: () => settle(submit) },
-    { signal, onDismiss: cancel }
-  );
+  AppDialog.confirm(title, message, { text: confirmLabel, style, onPress: submit }, { signal, onDismiss: onCancel });
 }
 
 export function askTopicAction(

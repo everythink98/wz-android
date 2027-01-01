@@ -70,7 +70,7 @@ export function inactiveTopicRead(topic: PreparedTopicDetail): TopicContentProps
     showVisibleQuoteAuthors: () => true,
     loadPreviousReplies: unexpectedAction,
     loadMoreReplies: unexpectedAction,
-    requestReplyLocation: unexpectedAction,
+    requestLocation: unexpectedAction,
     openTopic: unexpectedAction,
     refreshTopicReplies: unexpectedAction,
     refreshWholeTopic: unexpectedAction,

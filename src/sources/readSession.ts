@@ -11,7 +11,9 @@ import { FORUM_READ_COOKIE_POLICY_HEADER } from '@/platform/network/browserFetch
 import {
   RequestCanceledError,
   withAbortableTimeout,
+  withRequestBeforeSend,
   type Fetcher,
+  type RequestDispatchState,
   type RequestOptions
 } from '@/platform/network/request';
 import { rejectUnauthorizedResponse, requireForumAuthorization } from './forumAuthorization';
@@ -51,20 +53,50 @@ const local: Fetcher = async () => {
   throw new Error('本地读取不得发起网络请求');
 };
 
+export function isReadRequest(init?: RequestInit) {
+  return /^(GET|HEAD)$/i.test(init?.method ?? 'GET');
+}
+
 // Bind once at the first network request. Local results need no route, and
 // a recheck between requests must never move the read to a replacement route.
-export function captureReadRoute(getRoute: ReadSessionDependencies['getReadRouteSignal']) {
+export function captureReadRoute(getRoute: ReadSessionDependencies['getReadRouteSignal'], checkAccess?: () => void) {
   let signal: AbortSignal | undefined;
   let admission: Promise<void> | undefined;
+  function bindRoute() {
+    if (!getRoute) return;
+    return (admission ??= getRoute().then((route) => {
+      signal = route;
+    }));
+  }
+  function assertCurrent() {
+    if (signal?.aborted) throw new RequestCanceledError();
+    checkAccess?.();
+  }
   return {
     get signal() {
       return signal;
     },
-    bindRoute() {
-      if (!getRoute) return;
-      return (admission ??= getRoute().then((route) => {
-        signal = route;
-      }));
+    bindRoute,
+    assertCurrent,
+    // A private write can start with several reads. Retire them and any unsent
+    // request on a route change, but keep the receipt of an already sent write.
+    messageFetcher(
+      fetcher: Fetcher,
+      cancel?: AbortSignal,
+      write?: { dispatch?: RequestDispatchState; onResponse(method: RequestInit['method']): void }
+    ): Fetcher {
+      const read = withRequestBeforeSend(fetcher, assertCurrent);
+      const send = write?.dispatch ? withRequestBeforeSend(fetcher, assertCurrent, write.dispatch) : read;
+      return async (input, init) => {
+        const reading = isReadRequest(init);
+        if (!reading && write?.dispatch && cancel?.aborted) assertCurrent();
+        const ready = bindRoute();
+        if (ready) await withAbortableTimeout(ready, { signal: init?.signal ?? cancel });
+        const response = await (reading ? read : send)(input, init);
+        if (reading) assertCurrent();
+        else write?.onResponse(init?.method);
+        return response;
+      };
     }
   };
 }

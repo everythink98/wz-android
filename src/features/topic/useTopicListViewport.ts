@@ -18,13 +18,7 @@ type ListScrollEvent = NativeSyntheticEvent<ScrollSample>;
 type ViewportRead = Parameters<typeof useTopicReplyEdgeLoad>[0]['read'] &
   Pick<
     TopicScreenRead,
-    | 'topicReplies'
-    | 'readingEntry'
-    | 'cancelReplyLocation'
-    | 'readingRuntime'
-    | 'showVisibleQuoteAuthors'
-    | 'repliesLoading'
-    | 'repliesError'
+    'topicReplies' | 'readingEntry' | 'cancelReplyLocation' | 'readingRuntime' | 'showVisibleQuoteAuthors'
   >;
 
 export function useTopicListViewport({
@@ -113,7 +107,6 @@ export function useTopicListViewport({
     active,
     topicKey,
     listLoaded,
-    orderReady: !read.repliesLoading && !read.repliesError,
     readingEntry,
     readingLayout,
     items,

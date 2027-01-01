@@ -25,7 +25,7 @@ type TopicInputs = {
   checkAccount: TopicComposerRouteRuntimeValue['checkAccount'];
   network: Pick<
     ReturnType<typeof useNetworkProxyRuntime>,
-    'ensureNetworkProxyReady' | 'networkProxyFetcher' | 'webViewBlockMessage'
+    'ensureNetworkProxyReady' | 'networkProxyFetcher' | 'networkReads' | 'webViewBlockMessage'
   >;
 } & Pick<
   TopicRouteRuntimeValue,
@@ -57,7 +57,12 @@ export function useTopicRoutes({
   hosts: { requestReadVerification, showLinuxDoVerification, showYaohuoLogin, beginLinuxDoPacketAuthorization },
   openAccountSurface,
   checkAccount,
-  network: { ensureNetworkProxyReady, networkProxyFetcher, webViewBlockMessage: networkProxyWebViewBlockMessage }
+  network: {
+    ensureNetworkProxyReady,
+    networkProxyFetcher,
+    networkReads,
+    webViewBlockMessage: networkProxyWebViewBlockMessage
+  }
 }: TopicInputs) {
   const nodeSeekMediaUserAgent = getNodeSeekUserAgent();
   const effectiveNodeSeekUserId = confirmedNodeSeekUserId(accountSessionViewModels.nodeseek);
@@ -88,6 +93,7 @@ export function useTopicRoutes({
       contentWidth,
       ensureNetworkProxyReady,
       fetcher: networkProxyFetcher,
+      getReadRouteSignal: networkReads.signal,
       networkProxyWebViewBlockMessage,
       nodeSeekMediaUserAgent,
       notify,
@@ -114,6 +120,7 @@ export function useTopicRoutes({
       isWritableSessionTicketCurrent,
       getLinuxDoUserAgent,
       networkProxyFetcher,
+      networkReads,
       networkProxyWebViewBlockMessage,
       nodeSeekMediaUserAgent,
       getNodeSeekUserAgent,

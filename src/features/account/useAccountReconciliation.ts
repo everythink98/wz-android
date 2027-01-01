@@ -33,9 +33,6 @@ type ReconcileAccountStatusOptions = Omit<
   NonNullable<Parameters<Status['probeAccountStatus']>[1]>,
   'clearPendingLogout' | 'beforeProbe'
 >;
-type ReconciliationOrigin =
-  | Exclude<AuthReconciliationOrigin, { kind: 'custom-login' }>
-  | { kind: 'custom-login'; accept: CustomLoginCheck['accept'] };
 
 export function isVerificationRequiredResult(result: AccountReconcileResult) {
   return result.status === 'unknown' && result.errorInfo.kind === 'verification-required';
@@ -110,7 +107,7 @@ export function useAccountReconciliation({
     async (
       source: SessionSite,
       probeOptions: ReconcileAccountStatusOptions,
-      origin?: ReconciliationOrigin
+      origin?: AuthReconciliationOrigin
     ): Promise<AccountReconcileResult> => {
       // Reserve the handoff immediately but let a replacement document claim it in this turn.
       if (origin?.kind === 'closed') await Promise.resolve();
@@ -119,9 +116,9 @@ export function useAccountReconciliation({
       if (!status.isSiteReady(source)) {
         return unknownReconcileResult(source, new Error('本地登录身份尚未就绪，请稍后重试'));
       }
-      const acceptLogin = origin?.kind === 'custom-login' ? origin.accept : undefined;
-      const ownsOpenHandoff = () => (origin?.kind === 'custom-login') === (getActiveLogin() === source);
-      if (acceptLogin && !ownsOpenHandoff()) return { status: 'stale' };
+      const login = origin?.kind === 'custom-login';
+      const ownsOpenHandoff = () => login === (getActiveLogin() === source);
+      if (login && !ownsOpenHandoff()) return { status: 'stale' };
       const claim = claimAuthSurfaceReconciliation(
         registry,
         source,
@@ -155,28 +152,29 @@ export function useAccountReconciliation({
         if (!ownsDocuments()) throw new CancelledError();
         return handoffLinuxDoCookies();
       };
-      const canRetryCookieRelease = () =>
+      const canReleaseCookies = (generation = cookieGeneration) =>
         source === 'linuxdo' &&
         isCurrent() &&
-        linuxDoCookies.barrierGeneration === cookieGeneration &&
+        linuxDoCookies.barrierGeneration === generation &&
         !hasOpenLinuxDoSurface();
       const retryCookieRelease =
-        !needsHandoff && canRetryCookieRelease() && linuxDoCookies.hasUnconfirmedRelease(cookieGeneration);
-      let result: AccountReconcileResult;
+        !needsHandoff && canReleaseCookies() && linuxDoCookies.hasUnconfirmedRelease(cookieGeneration);
+      const handoffInProbe = needsHandoff && !login && !untouchedTicket;
+      let result: Awaited<ReturnType<typeof probeAccountStatus>>;
       try {
         if (!isCurrent()) return { status: 'stale' };
-        if (untouchedTicket && needsHandoff) {
-          await linuxDoCookies.settlePreparation();
+        // Interactive login reports handoff failures in the modal, before an account probe starts.
+        if (needsHandoff && !handoffInProbe) {
+          if (untouchedTicket) await linuxDoCookies.settlePreparation();
           await handoffClaimedCookies();
+          if (!ownsDocuments()) return { status: 'stale' };
         }
-        if (!isCurrent()) return { status: 'stale' };
-        const snapshot = untouchedTicket ? readAccountSessionSnapshot(source) : undefined;
-        const access = snapshot && accountSessionAccess(snapshot);
+        const snapshot = readAccountSessionSnapshot(source);
+        const access = untouchedTicket && accountSessionAccess(snapshot);
         if (
-          snapshot &&
           access &&
           access.identityTrust !== 'unknown' &&
-          access.identityKey === untouchedTicket?.identityKey &&
+          access.identityKey === untouchedTicket.identityKey &&
           readSessionEpoch(source) === untouchedTicket.sessionEpoch &&
           canCompleteHandoff()
         ) {
@@ -197,28 +195,21 @@ export function useAccountReconciliation({
               try {
                 return await clearManagedLoginCredentials(source, current);
               } finally {
-                if (
-                  source === 'linuxdo' &&
-                  clearingGeneration === linuxDoCookies.barrierGeneration &&
-                  isCurrent() &&
-                  canCompleteHandoff() &&
-                  !hasOpenLinuxDoSurface()
-                )
-                  await handoffLinuxDoCookies();
+                if (canReleaseCookies(clearingGeneration) && canCompleteHandoff()) await handoffLinuxDoCookies();
               }
             },
-            ...(needsHandoff || unmountLogin || retryCookieRelease
+            ...(handoffInProbe || unmountLogin || retryCookieRelease
               ? {
                   beforeProbe: async () => {
-                    if (needsHandoff) await handoffClaimedCookies();
+                    if (handoffInProbe) await handoffClaimedCookies();
                     else if (unmountLogin) await awaitLoginUnmount(unmountLogin);
                     else {
-                      if (!canRetryCookieRelease()) throw new CancelledError();
+                      if (!canReleaseCookies()) throw new CancelledError();
                       await linuxDoCookies.retryRelease(cookieGeneration).catch((error: unknown) => {
-                        if (!canRetryCookieRelease()) throw new CancelledError();
+                        if (!canReleaseCookies()) throw new CancelledError();
                         throw error;
                       });
-                      if (!canRetryCookieRelease()) throw new CancelledError();
+                      if (!canReleaseCookies()) throw new CancelledError();
                     }
                     if (!isCurrent()) throw new CancelledError();
                   }
@@ -231,36 +222,46 @@ export function useAccountReconciliation({
       } catch (error) {
         return isCancelledError(error) || !isCurrent() ? { status: 'stale' } : unknownReconcileResult(source, error);
       }
-      if (acceptLogin && !acceptLogin(result)) return result;
+      if (login && !result.loginAccepted) return result;
       const snapshot = readAccountSessionSnapshot(source);
+      // Closing, refreshing or restoring the account cannot make a choice for the user.
+      if (!login && snapshot.handoffPending === 'choice') {
+        if (ownsDocuments()) releaseAuthSurfaceTickets(registry, tickets);
+        return { status: 'stale' };
+      }
       if (
-        acceptLogin &&
-        (!canCompleteHandoff() ||
-          !snapshot ||
-          accountSessionIdentityKey(snapshot) !== accountSessionIdentityKey(result.session))
+        login &&
+        (!canCompleteHandoff() || accountSessionIdentityKey(snapshot) !== accountSessionIdentityKey(result.session))
       ) {
         return { status: 'stale' };
       }
       if (
         canCompleteHandoff() &&
         !(result.status === 'anonymous' && probeOptions.publishAnonymous === false) &&
-        (preparation?.pending || snapshot?.handoffPending)
+        (preparation?.pending || snapshot.handoffPending)
       ) {
-        const ownsHandoff = () => ownsDocuments() && canCompleteHandoff() && (!acceptLogin || acceptLogin(result));
+        const ownsHandoff = () => ownsDocuments() && canCompleteHandoff();
         const ownsSnapshot = () => ownsHandoff() && readAccountSessionSnapshot(source) === snapshot;
         // A replacement surface needs its own marker once this save can clear the current one.
         preparation?.settling();
-        const persisted = snapshot && (await saveAccountSessionSnapshot(snapshot, ownsSnapshot).catch(() => false));
+        const persisted = await saveAccountSessionSnapshot(snapshot, {
+          isCurrent: ownsSnapshot,
+          completeHandoff: true
+        }).catch(() => false);
         if (!ownsHandoff()) return { status: 'stale' };
         const committed = readAccountSessionSnapshot(source);
-        const alreadyCommitted =
-          !!snapshot &&
-          !!committed &&
-          !committed.handoffPending &&
-          !preparation?.pending &&
-          accountSessionAccess(snapshot).identityKey === accountSessionAccess(committed).identityKey;
-        if (committed !== snapshot && !alreadyCommitted) return { status: 'stale' };
-        if (!persisted && !alreadyCommitted) {
+        if (committed !== snapshot) {
+          // Another reconciliation may have completed this exact account while our write was queued.
+          if (
+            committed.handoffPending ||
+            preparation?.pending ||
+            accountSessionIdentityKey(snapshot) !== accountSessionIdentityKey(committed)
+          )
+            return { status: 'stale' };
+        } else if (persisted) {
+          preparation?.persisted();
+          settleAccountSessionHandoff(source);
+        } else {
           const error = new Error('登录会话交接未能保存，请刷新账号页面重试');
           settleAccountSessionHandoff(source, error.message);
           return {
@@ -269,10 +270,6 @@ export function useAccountReconciliation({
             errorInfo: { ...sourceErrorFromUnknown(source, error), reason: 'account_handoff_storage' }
           };
         }
-        if (!alreadyCommitted) {
-          if (preparation) preparation.persisted();
-          settleAccountSessionHandoff(source);
-        }
       }
       if (tickets.length && !ownsDocuments()) return { status: 'stale' };
       releaseAuthSurfaceTickets(registry, tickets);
@@ -280,7 +277,7 @@ export function useAccountReconciliation({
     }
   );
   const reconcileAccountStatus = useLatestCallback(
-    (source: SessionSite, options: ReconcileAccountStatusOptions = {}, origin?: ReconciliationOrigin) =>
+    (source: SessionSite, options: ReconcileAccountStatusOptions = {}, origin?: AuthReconciliationOrigin) =>
       trackAuthReconciliation(registry, source, runAccountReconciliation(source, options, origin))
   );
   const finishAuthSurfaceTicket = useLatestCallback(
@@ -416,16 +413,16 @@ export function useAccountReconciliation({
     accountSessionViewModels
   ]);
   const reconcileCustomLogin = useCallback(
-    (site: SessionSite, { isCurrent, accept }: CustomLoginCheck) =>
+    (site: SessionSite, check: CustomLoginCheck) =>
       reconcileAccountStatus(
         site,
         {
           publishAnonymous: false,
-          isCurrent,
+          ...check,
           yaohuoIdentityOnly: site === 'yaohuo',
           foreground: true
         },
-        { kind: 'custom-login', accept }
+        { kind: 'custom-login' }
       ),
     [reconcileAccountStatus]
   );

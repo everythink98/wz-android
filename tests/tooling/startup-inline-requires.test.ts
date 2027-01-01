@@ -1,10 +1,11 @@
 import { expectNoCalls } from '../unit/checks';
 import { unexpectedFetch } from '../helpers/unexpectedFetch';
-import { readFileSync } from 'node:fs';
+import { globSync, readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { runInNewContext } from 'node:vm';
 import { describe, expect, it, vi } from 'vitest';
+import ts from 'typescript';
 import type { ConfigT } from '@expo/metro/metro-config';
 import type { transform } from '@expo/metro-config/build/transform-worker/metro-transform-worker';
 import type { NotificationAdapterAccess } from '@/sources/notificationAdapter';
@@ -83,6 +84,31 @@ describe('production startup Metro transform', () => {
     nativeRequire.resolve(name);
     return modules[name];
   };
+
+  it('resolves every icon used by the app without bundling the Lucide root', async () => {
+    const names = new Set<string>();
+    for (const file of globSync('src/**/*.{ts,tsx}', { cwd: root, exclude: ['**/*.test.*'] })) {
+      const source = ts.createSourceFile(file, readFileSync(path.join(root, file), 'utf8'), ts.ScriptTarget.Latest);
+      for (const node of source.statements) {
+        if (!ts.isImportDeclaration(node) || !ts.isStringLiteral(node.moduleSpecifier)) continue;
+        const imports = node.importClause;
+        if (node.moduleSpecifier.text !== 'lucide-react-native' || imports?.isTypeOnly) continue;
+        const bindings = imports?.namedBindings;
+        if (!bindings || !ts.isNamedImports(bindings)) continue;
+        for (const spec of bindings.elements) if (!spec.isTypeOnly) names.add((spec.propertyName ?? spec.name).text);
+      }
+    }
+    const icons = [...names].join(', ');
+    const { dependencies } = await compile(
+      `import { ${icons} } from 'lucide-react-native'; export const values = [${icons}];`
+    );
+    const paths = dependencies.map(({ name }) => name).filter((name) => name.startsWith('lucide-react-native'));
+    expect(paths.length).toBeGreaterThan(0);
+    for (const name of paths) {
+      expect(name).toMatch(/^lucide-react-native\/icons\//);
+      nativeRequire.resolve(name);
+    }
+  });
 
   it('keeps icon aliases when narrowing Android imports', async () => {
     const stubs: Record<string, ModuleExports> = {

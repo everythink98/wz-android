@@ -1,6 +1,7 @@
 import { type ComposerInitPayload as RuntimeConfig } from './structuredComposerBridge';
 import {
   type JSONContent,
+  Mark,
   Node as TiptapNode,
   mergeAttributes,
   type Editor as TiptapEditor,
@@ -48,7 +49,7 @@ import { type EditorRuntimeDocument, createEditorRuntimeDocument } from './edito
 import { Paragraph } from '@tiptap/extension-paragraph';
 import { Link } from '@tiptap/extension-link';
 import { Markdown } from '@tiptap/markdown';
-import { createComposerImage, linkedImageTokenizer } from './editorImageExtension';
+import { createComposerImage, readComposerLink } from './editorImageExtension';
 import { markdownLink } from './markdownLink';
 import { transformHtmlSegments, htmlTagAttribute } from '@/domain/forum/htmlSegments';
 import DOMPurify from 'dompurify';
@@ -874,22 +875,22 @@ function diagramBlock(token: MarkdownToken) {
   if (close?.[1]?.startsWith(open[1]!)) return { kind, raw };
 }
 
+// A longer delimiter also keeps Marked from ending a link label at an inner run of backticks.
+function codeDelimiter(text: string, minimum: number, tilde = false) {
+  let width = minimum;
+  for (const run of text.matchAll(tilde ? /~+/g : /`+/g)) width = Math.max(width, run[0].length + 1);
+  return (tilde ? '~' : '`').repeat(width);
+}
+
 export function markdownCodeBlock(text: string, language = '') {
   // A diagram card writes its own raw source. Editable examples must stay ordinary code when reopened.
-  const tilde = diagramLanguage.test(language) || language.includes('`');
-  let width = 3;
-  for (const run of text.matchAll(tilde ? /~+/g : /`+/g)) width = Math.max(width, run[0].length + 1);
-  const fence = (tilde ? '~' : '`').repeat(width);
+  const fence = codeDelimiter(text, 3, diagramLanguage.test(language) || language.includes('`'));
   return fence + language + '\n' + text + '\n' + fence;
 }
 
 export function markdownCodeSpan(text: string) {
-  // Inline delimiters close only on a run of exactly the same length.
-  const runs = new Set(text.match(/`+/g)?.map((run) => run.length));
   // An extra inner delimiter also prevents Tiptap from moving edge whitespace outside the mark.
-  let width = /^[\s`]|[\s`]$/.test(text) ? 2 : 1;
-  while (runs.has(width)) width++;
-  const fence = '`'.repeat(width);
+  const fence = codeDelimiter(text, /^\s|\s$/.test(text) ? 2 : 1);
   // CommonMark removes one surrounding space unless the entire span is spaces.
   const pad =
     text.startsWith('`') || text.endsWith('`') || (text.startsWith(' ') && text.endsWith(' ') && /[^ ]/.test(text))
@@ -900,7 +901,7 @@ export function markdownCodeSpan(text: string) {
 
 // Tiptap 3.31 renders a code mark around a placeholder with one backtick
 // per side (upstream #8298). Add any extra delimiters to the serialized
-// copy while the actual span text is available. Code excludes other marks.
+// copy while the actual span text is available, including code inside links.
 function prepareCodeSpans(node: JSONContent): JSONContent {
   if (node.content) return { ...node, content: node.content.map(prepareCodeSpans) };
   const text = node.text;
@@ -913,6 +914,9 @@ function prepareCodeSpans(node: JSONContent): JSONContent {
 const ComposerStarterKit = StarterKit.extend({
   addExtensions() {
     return (this.parent?.() ?? []).map((extension) => {
+      // A Markdown code span can be the label of a link, but its contents are literal.
+      if (extension instanceof Mark && extension.name === 'code')
+        return extension.extend({ excludes: 'bold code italic strike underline' });
       if (!(extension instanceof TiptapNode)) return extension;
       if (extension.name === 'codeBlock') {
         return extension.extend({
@@ -1342,7 +1346,6 @@ export function composerEditorExtensions(runtimeDocument: EditorRuntimeDocument 
     }
   });
   const attachmentLink = Link.extend({
-    markdownTokenizer: linkedImageTokenizer,
     addAttributes() {
       return {
         ...this.parent?.(),
@@ -1391,7 +1394,7 @@ export function composerEditorExtensions(runtimeDocument: EditorRuntimeDocument 
       markedOptions: {
         gfm: true,
         breaks: true,
-        extensions: { renderers: {}, childTokens: {}, block: [readBlockStart] }
+        extensions: { renderers: {}, childTokens: {}, block: [readBlockStart], inline: [readComposerLink] }
       }
     }),
     paragraph,

@@ -869,7 +869,6 @@ export function useAccountRuntime({
     fillNativeForm: credentials.fillNativeForm,
     finishAuthSurfaceTicket,
     getWebViewPreparation,
-    handoffLinuxDoCookies,
     isNativeFillPending: credentials.isNativeFillPending,
     loginNavigation,
     nativeFillPendingSite: credentials.nativeFillPendingSite,

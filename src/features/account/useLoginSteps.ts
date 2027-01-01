@@ -1,20 +1,22 @@
 import { useEffect, useLayoutEffect, type RefObject } from 'react';
-import { reduceCustomLoginState, type CustomLoginState } from '@/domain/session/customLoginMachine';
+import {
+  accountAwaitingChoice,
+  reduceCustomLoginState,
+  type CustomLoginState
+} from '@/domain/session/customLoginMachine';
 import type { AccountReconcileResult } from '@/domain/session/sessionContracts';
 import type { SessionSite } from '@/domain/session/siteSessionState';
 import { createTrace, finishDiagnosticTrace } from '@/platform/diagnostics/diagnostics';
 import { errorMessage } from '@/platform/network/errors';
 import { sourceErrorFromUnknown } from '@/sources/sourceErrors';
 import { subscribeBackground } from '@/ui/hooks/useScopedVisit';
-import { waitForLinuxDoLoginInitialization, type LinuxDoLoginPage } from './linuxDoLoginInitialization';
 
 export type CustomLoginCheck = {
   isCurrent(): boolean;
-  accept(result: AccountReconcileResult): boolean;
+  decideLogin(result: AccountReconcileResult): 'accept' | 'choose' | 'retry';
 };
 
 export type LoginCheckActions = {
-  handoffLinuxDoCookies: (parentTraceId?: string) => Promise<void>;
   onConfirmedReauthentication: (site: SessionSite) => void;
   reconcileAccountStatus: (site: SessionSite, check: CustomLoginCheck) => Promise<AccountReconcileResult>;
   prepareLinuxDoCookieResponseBarrier: () => Promise<void>;
@@ -30,49 +32,17 @@ type LoginSteps = {
   state: CustomLoginState | null;
   appActive: boolean;
   optionsRef: RefObject<LoginCheckActions>;
-  page: RefObject<LinuxDoLoginPage | null>;
   dispatch: (event: Parameters<typeof reduceCustomLoginState>[1]) => CustomLoginState | null;
+  commitState: (next: CustomLoginState) => void;
   prepareBrowser: PrepareBrowserLogin;
   finishCheck: (next: CustomLoginState | null, sessionId: string) => void;
 };
-
-function initialize(
-  { sessionId, attemptId }: Extract<CustomLoginState, { phase: 'session_init' }>,
-  isCurrent: () => boolean,
-  page: LoginSteps['page'],
-  dispatch: LoginSteps['dispatch']
-) {
-  void waitForLinuxDoLoginInitialization(() => page.current, isCurrent).then(
-    (initialized) => {
-      if (!isCurrent()) return;
-      if (initialized) {
-        dispatch({ type: 'session-init-completed', sessionId, attemptId });
-      } else {
-        dispatch({
-          type: 'session-init-failed',
-          sessionId,
-          attemptId,
-          message: '网站登录初始化尚未完成，请稍后重试。'
-        });
-      }
-    },
-    (error: unknown) => {
-      if (!isCurrent()) return;
-      dispatch({
-        type: 'session-init-failed',
-        sessionId,
-        attemptId,
-        message: errorMessage(error) || '网站登录初始化超时，请稍后重试。'
-      });
-    }
-  );
-}
 
 async function verify(
   current: Extract<CustomLoginState, { phase: 'verifying' }>,
   isCurrent: () => boolean,
   optionsRef: LoginSteps['optionsRef'],
-  dispatch: LoginSteps['dispatch'],
+  commitState: LoginSteps['commitState'],
   finishCheck: LoginSteps['finishCheck']
 ) {
   const { sessionId, attemptId, site } = current;
@@ -80,32 +50,36 @@ async function verify(
   const verificationEvent = (reconciled: AccountReconcileResult) =>
     ({ type: 'verify-resolved', sessionId, attemptId, reconciled }) as const;
   let reconciled: AccountReconcileResult;
+  let decision: CustomLoginState | undefined;
   try {
-    if (site === 'linuxdo') {
-      await optionsRef.current.handoffLinuxDoCookies();
-      if (!isCurrent()) return;
-    }
     reconciled = await optionsRef.current.reconcileAccountStatus(site, {
       isCurrent,
-      accept: (result) => reduceCustomLoginState(current, verificationEvent(result)).phase === 'confirmed'
+      decideLogin(result) {
+        decision = reduceCustomLoginState(current, verificationEvent(result));
+        if (decision.phase === 'confirmed') return 'accept';
+        return accountAwaitingChoice(decision) ? 'choose' : 'retry';
+      }
     });
   } catch (error) {
     reconciled = { status: 'unknown', error: errorMessage(error), errorInfo: sourceErrorFromUnknown(site, error) };
   }
   if (!isCurrent()) return;
   const event = verificationEvent(reconciled);
-  const nextPhase = reduceCustomLoginState(current, event).phase;
-  if (site === 'linuxdo' && nextPhase !== 'confirmed' && nextPhase !== 'confirmation_pending') {
+  const next = decision && 'session' in reconciled ? decision : reduceCustomLoginState(current, event);
+  if (site === 'linuxdo' && next.phase !== 'confirmed' && next.phase !== 'confirmation_pending') {
     try {
       await optionsRef.current.prepareLinuxDoCookieResponseBarrier();
     } catch {
-      if (isCurrent()) dispatch({ ...event, reopenError: '登录会话交接未完成，请重新检测或重新打开登录。' });
+      if (isCurrent())
+        commitState(
+          reduceCustomLoginState(current, { ...event, reopenError: '登录会话交接未完成，请重新检测或重新打开登录。' })
+        );
       return;
     }
   }
   if (!isCurrent()) return;
-  const next = dispatch(event);
-  if (site === 'yaohuo' && next?.lastOutcome) {
+  commitState(next);
+  if (site === 'yaohuo' && next.lastOutcome) {
     const outcome = next.lastOutcome;
     const pageStatus = outcome.actualUser
       ? 'logged-in'
@@ -118,7 +92,7 @@ async function verify(
     });
   }
   // Identity changes already advance the session during reconciliation.
-  if (next?.phase === 'confirmed' && next.outcome.kind === 'confirmed-reauth' && reconciled.status === 'same') {
+  if (next.phase === 'confirmed' && next.outcome.kind === 'confirmed-reauth' && reconciled.status === 'same') {
     optionsRef.current.onConfirmedReauthentication(site);
   }
   finishCheck(next, sessionId);
@@ -131,8 +105,8 @@ export function useLoginSteps({
   state,
   appActive,
   optionsRef,
-  page,
   dispatch,
+  commitState,
   prepareBrowser,
   finishCheck
 }: LoginSteps) {
@@ -157,29 +131,16 @@ export function useLoginSteps({
     interrupt();
   }, [appActive, verification, dispatch, login]);
 
-  const step =
-    state?.phase === 'browser_otp_prepare' ||
-    (state?.phase === 'session_init' && !state.challengeVisible && !state.resumeOtp)
-      ? state
-      : verification;
+  const step = state?.phase === 'browser_otp_prepare' ? state : verification;
   useEffect(() => {
     const lifetime = login.signal;
     if (!step || lifetime.aborted || login.current !== step) return;
     let retired = false;
     const isCurrent = () => !retired && !lifetime.aborted && login.current === step;
-    switch (step.phase) {
-      case 'browser_otp_prepare':
-        prepareBrowser(step, isCurrent);
-        break;
-      case 'session_init':
-        initialize(step, isCurrent, page, dispatch);
-        break;
-      case 'verifying':
-        void verify(step, isCurrent, optionsRef, dispatch, finishCheck);
-        break;
-    }
+    if (step.phase === 'browser_otp_prepare') prepareBrowser(step, isCurrent);
+    else void verify(step, isCurrent, optionsRef, commitState, finishCheck);
     return () => {
       retired = true;
     };
-  }, [step, login, page, optionsRef, dispatch, prepareBrowser, finishCheck]);
+  }, [step, login, optionsRef, commitState, prepareBrowser, finishCheck]);
 }

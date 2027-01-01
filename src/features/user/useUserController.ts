@@ -66,6 +66,7 @@ type Resume = (
 type Task = {
   queryKey: QueryKey;
   plan: ForumReadPlan;
+  ownsProfile?: () => boolean;
   resume: Resume;
 };
 
@@ -84,7 +85,15 @@ function useActivity<T>(
   const { profile, active, plan } = owner;
   const client = useQueryClient();
   const queryKey = userQueryKeys.lane(owner.key, lane);
-  const current = () => !!profile && owner.current() && client.getQueryData(owner.key) === profile;
+  // A count refresh changes pagination, but only a change of owner retires the read.
+  const matchingProfile = () => {
+    if (!profile) return;
+    const latest = client.getQueryData<UserDetails>(owner.key);
+    if (latest?.id !== profile.id || (profile.linuxDoUserId != null && latest.linuxDoUserId !== profile.linuxDoUserId))
+      return;
+    return latest;
+  };
+  const currentProfile = () => (owner.current() ? matchingProfile() : undefined);
   const readPage = (user: UserDetails, cursor: Cursor, signal: AbortSignal) =>
     read({ source: plan.source, profile: user, cursor, signal }, { plan });
   const options = {
@@ -96,41 +105,45 @@ function useActivity<T>(
     getNextPageParam: (page: UserActivityPage<T>, _pages: unknown, _cursor: Cursor, consumed: Cursor[]) =>
       consumed.includes(page.nextCursor) ? null : page.nextCursor,
     queryFn: ({ signal, pageParam }: { signal: AbortSignal; pageParam: Cursor }) => {
-      if (!profile) throw new CancelledError();
-      return readPage(profile, pageParam, signal);
+      const user = currentProfile();
+      if (!user) throw new CancelledError();
+      return readPage(user, pageParam, signal);
     }
   };
   const [query, refresh] = useFirstPageInfiniteQuery<UserActivityPage<T>, Cursor>(options);
   const { data, error, isFetching, isFetchingNextPage, isFetchNextPageError, hasNextPage, fetchNextPage } = query;
   const cursor = hasNextPage ? data?.pages.at(-1)?.nextCursor : null;
-  const more = () => fetchNextPage({ cancelRefetch: false });
-  const retry = () => {
-    if (!current()) return;
-    return isFetchNextPageError ? more() : refresh();
+  // A withdrawn lane can be rebuilt under the same name and UID. Old UI
+  // actions cannot target it. Verification checks its own failed entry.
+  const entry = getQueryEntry(client, queryKey);
+  const request = (next: boolean) => {
+    if (!currentProfile() || !entry || getQueryEntry(client, queryKey) !== entry) return;
+    return next ? fetchNextPage({ cancelRefetch: false }) : refresh();
   };
   const task: Task = {
     queryKey,
     plan,
+    ownsProfile: () => !!matchingProfile(),
     resume: (signal) =>
       resumeInfiniteQueryPage(
         client,
         options,
         isFetchNextPageError && cursor ? { kind: 'next', pageParam: cursor } : { kind: 'first' },
-        current,
+        () => !!currentProfile(),
         signal
       )
   };
   return {
     task,
     first: (user: UserDetails, signal: AbortSignal) => readPage(user, null, signal),
-    more: () => (cursor && current() ? more() : undefined),
+    more: () => (cursor ? request(true) : undefined),
     view: {
       items: useMemo(() => (data ? project(data.pages.map((p) => p.items)) : undefined), [data, project]),
       nextCursor: cursor,
       busy: isFetching && !isFetchingNextPage,
       loadingMore: isFetchingNextPage,
       error: error ? sourceErrorFromUnknown(plan.source, error) : null,
-      retry
+      retry: () => request(isFetchNextPageError)
     }
   };
 }
@@ -322,6 +335,8 @@ export function useUserController(options: Options) {
         isCurrent: () =>
           outstanding() &&
           visit.isCurrent() &&
+          // During verification the read plan may temporarily become public.
+          failed.ownsProfile?.() !== false &&
           readGateway.getReadPlan(source, 'user-profile').sessionEpoch === plan.sessionEpoch,
         cancel: () => {
           if (entry.state.dataUpdateCount === revision) void entry.cancel({ revert: true });

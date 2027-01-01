@@ -1623,6 +1623,53 @@ describe('Composer editor runtime codec', () => {
   });
 
   it.each([
+    ['1.', '   '],
+    ['iv.', '    '],
+    ['1. outer\n   a.', '      ']
+  ])(
+    '[WRITE-05] keeps a diagram and the next spoiler separate in an ordered list after editing and reopening (#%#)',
+    async (marker, indent) => {
+      const blocks = ['```mermaid', 'graph TD', '1. item', '  ```', '[spoiler]hidden[/spoiler]']
+        .map((line) => indent + line)
+        .join('\n');
+      const markdown = ['intro', '', marker + ' first', indent + 'second', blocks, '', 'END'].join('\n');
+      const options = { intentKind: 'create-topic', documentEpoch: 7 } as const;
+      const { host, send, readDraft, replyFor } = await mountSource(markdown, options);
+      await send(modeMessage('rich'));
+      const doc = editorDocument(host);
+      expect(doc.querySelector('li .private-mermaid')).not.toBeNull();
+      expect(doc.querySelector('li .private-spoiler')).not.toBeNull();
+      await send(modeMessage('source'));
+      await changeSource(sourceView(host), { from: 0, insert: '新增' });
+      await send(modeMessage('rich'));
+      const draft = await readDraft('draft');
+      await send(initMessage({ ...options, markdown: draft.markdown }));
+      expect(doc.querySelector('li .private-mermaid')).not.toBeNull();
+      expect(doc.querySelector('li .private-spoiler')).not.toBeNull();
+      expect(doc.querySelector('li p br')?.parentElement?.textContent).toBe('firstsecond');
+      expect(doc.textContent).not.toContain('hidden');
+      await send(submissionMessage('submit'));
+      const submitted = replyFor('submit', 'SNAPSHOT').payload.snapshot;
+      expect(submitted.markdown).toContain('新增intro');
+      expect(submitted.markdown).toContain(blocks);
+      expect(submitted.markdown).toBe(draft.markdown);
+    }
+  );
+
+  it.each(['1. text\n   ', '1. '])('[WRITE-05] keeps list markers inside fenced code after %j', async (start) => {
+    const markdown = start + '```markdown\n   1. item\n   ```\n   [spoiler]hidden[/spoiler]';
+    const { host, readDraft, send } = await mountSource(markdown);
+    await send(modeMessage('rich'));
+    const doc = editorDocument(host);
+    expect(doc.querySelector('li pre code')?.textContent).toBe('1. item');
+    expect(doc.querySelector('li .private-spoiler')).not.toBeNull();
+    expect(doc.textContent).not.toContain('hidden');
+    await send(initMessage({ markdown: (await readDraft('draft')).markdown }));
+    expect(doc.querySelector('li pre code')?.textContent).toBe('1. item');
+    expect(doc.querySelector('li .private-spoiler')).not.toBeNull();
+  });
+
+  it.each([
     '[spoiler][答案](https://example.org)[/spoiler]',
     '[details=展开][链接](https://example.org)[/details]',
     '[spoiler](答案)[/spoiler]'
@@ -3593,11 +3640,13 @@ describe('Composer editor runtime codec', () => {
     ['nodeseek', String.raw`![a\\[b]c](https://example.org/p.jpg)`],
     ['nodeseek', '`` 代码 `[![封面[正面]](https://example.org/p.jpg)](https://example.org/article)` 结束 ``'],
     ['linuxdo', '```` `示例 `` 双 ``` 三` ````'],
+    ['nodeseek', '[`A```B`](https://example.org/code "示例")', 'A```B'],
+    ['linuxdo', '[见 www.example.com 的 `X``Y` 说明](https://example.org/code "示例")', 'X``Y'],
     ['nodeseek', '![预留](<> "待补图")'],
     ['linuxdo', `[报告.pdf|attachment](upload://report.pdf '附件 "标题"')`]
   ] as const)(
     '[WRITE-05] keeps images and links after editing a different paragraph on %s #%#',
-    async (site, linked) => {
+    async (site, linked, expectedCode?: string) => {
       const options = { site, intentKind: 'edit-topic' } as const;
       const next = '[下篇](https://example.org/next)';
       const { host, send, readDraft } = await mountSource('介绍\n\n' + linked + next, options);
@@ -3607,6 +3656,13 @@ describe('Composer editor runtime codec', () => {
       expect(untouched[0]?.type).toBe(/^\[?!\[/.test(linked) ? 'image' : 'paragraph');
       if (linked.startsWith('`')) expect(untouched[0]?.content?.[0]?.marks).toContainEqual({ type: 'code' });
       if (linked.startsWith('[![')) expect(untouched[0]?.attrs?.imageLink?.href).toBeTruthy();
+      if (expectedCode) {
+        editor.state.doc.check();
+        const link = editorDocument(host).querySelector('a');
+        expect(link?.querySelector('code')?.textContent).toBe(expectedCode);
+        expect(link?.getAttribute('href')).toBe('https://example.org/code');
+        expect(link?.title).toBe('示例');
+      }
       await act(async () => editor.view.dispatch(editor.state.tr.insertText('新增', 1)));
       const draft = await readDraft('after');
       expect(draft.mode).toBe('rich');
@@ -4826,6 +4882,39 @@ describe('Composer editor runtime codec', () => {
     const doc = editorDocument(host);
     expect(doc.querySelector('p code')?.textContent).toBe(text);
     expect(doc.querySelector('pre code')?.textContent).toBe('body');
+  });
+
+  it('[WRITE-05] formats code inside a link without losing the destination or title', async () => {
+    const text = 'X``Y';
+    const markdown = '[' + text + '](/t/topic/123 "标题")';
+    const { host, toolbarAction, send, command, readDraft } = await mountSource(markdown);
+    const view = sourceView(host);
+    await act(async () => view.dispatch({ selection: { anchor: 1, head: 1 + text.length } }));
+    await toolbarAction('code');
+    expect(view.state.selection.main.head).toBe(view.state.doc.toString().indexOf(']'));
+    await command({ name: 'undo' });
+    expect(view.state.doc.toString()).toBe(markdown);
+    await command({ name: 'redo' });
+    await send(modeMessage('rich'));
+    const link = editorDocument(host).querySelector('a');
+    expect(link?.querySelector('code')?.textContent).toBe(text);
+    expect(link?.getAttribute('href')).toBe('/t/topic/123');
+    expect(link?.title).toBe('标题');
+    expect((await readDraft('formatted')).markdown).toBe(view.state.doc.toString());
+  });
+
+  it('[WRITE-05] formats code inside a link in rich mode and restores the original marks on undo', async () => {
+    const markdown = '[**hello**](/docs "说明")';
+    const { host, toolbarAction, readDraft, command } = await mountRuntime({ markdown });
+    const doc = editorDocument(host);
+    await act(async () => doc.editor.commands.setTextSelection({ from: 1, to: 6 }));
+    await toolbarAction('code');
+    expect(doc.querySelector('a code')?.textContent).toBe('hello');
+    expect(doc.querySelector('strong')).toBeNull();
+    expect((await readDraft('code-link')).markdown).toBe('[`hello`](/docs "说明")');
+    await command({ name: 'undo' });
+    expect(doc.querySelector('a strong')?.textContent).toBe('hello');
+    expect((await readDraft('undo-link')).markdown).toBe(markdown);
   });
 
   it('excludes rich-to-source synchronization from CodeMirror undo', async () => {

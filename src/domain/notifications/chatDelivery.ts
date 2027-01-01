@@ -45,7 +45,10 @@ const workSchema = z.object({
       .refine((rule) => rule.anchor !== undefined || rule.cutoffSecond !== undefined)
   ]),
   seenInChannel: z.literal(true).optional(),
-  unreadConflict: z.literal(true).optional()
+  unreadConflict: z.literal(true).optional(),
+  // Unread history already qualified for a digest. A missing timestamp is
+  // different from an unresolved message; no message body is kept.
+  confirmedHistoryAt: time.nullable().optional()
 });
 const windowSchema = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('complete'), firstPageTimeMs: time.optional() }),
@@ -214,8 +217,8 @@ export function prepareChatDelivery(observation: ChatDeliveryObservation) {
   const channelDirectory = new Map(directory?.channels.map((channel) => [channel.channelId, channel]));
   const unmutedThreads = directory?.unreadThreads.filter((t) => !channelDirectory.get(t.channelId)?.muted) ?? [];
   const notices = new Map<number, Notice | null>();
-  const unlocated: { messageId: number; channelId?: string; createdAt: string | null }[] = [];
-  const retained = new Map<number, string>();
+  const unlocated: string[] = [];
+  const retained = new Set<string>();
   const observedMessages = new Map<string, { channelId: string; message: ChatHistoryMessage }>();
   for (const { chatMessageId, chatChannelId, chatThreadId, chatTargetKind, unread, createdAt } of notifications) {
     const messageId = chatApiNumericId(chatMessageId);
@@ -223,9 +226,9 @@ export function prepareChatDelivery(observation: ChatDeliveryObservation) {
     const channelId = chatApiId(chatChannelId);
     const threadId = chatApiId(chatThreadId);
     const muted = channelId && channelDirectory.get(channelId)?.muted;
-    if (!muted) retained.set(messageId, receipt(messageId));
+    if (!muted) retained.add(receipt(messageId));
     if (!channelId || (chatTargetKind === 'thread' && !threadId && !unread)) {
-      if (!muted) unlocated.push({ messageId, channelId, createdAt });
+      if (!muted) unlocated.push(receipt(messageId));
       continue;
     }
     const target: ChatTarget = threadId
@@ -248,7 +251,7 @@ export function prepareChatDelivery(observation: ChatDeliveryObservation) {
   for (const [channelId, history] of ordered) {
     for (const message of [...history.messages].reverse()) {
       const token = receipt(message.id);
-      retained.set(message.id, token);
+      retained.add(token);
       observedMessages.set(token, { channelId, message });
     }
   }
@@ -329,14 +332,18 @@ type Evidence = {
 };
 
 function collectCandidates(previous: ChatDeliveryState | undefined, scan: PreparedChatDelivery) {
+  const saved = new Map(previous?.pending.map((work) => [work.target.messageId, work]));
   const byMessage = new Map<number, Evidence>();
-  for (const saved of previous?.pending ?? []) {
-    byMessage.set(saved.target.messageId, { target: saved.target, saved });
+  function candidateFor(messageId: number): Evidence | undefined {
+    const work = saved.get(messageId);
+    return byMessage.get(messageId) ?? (work && { target: work.target, saved: work });
   }
+  // The latest inbox and history own the receipt window. Persisting work
+  // between polls must never move it ahead of a newly observed message.
   for (const notice of scan.notices.values()) {
     if (!notice) continue;
     const { target } = notice;
-    const pending = byMessage.get(target.messageId);
+    const pending = candidateFor(target.messageId);
     // Muting blocks new work, but read and conflicting notices still update
     // the same message deferred during an earlier directory failure.
     if (pending ? !compatibleLocation(pending.target, target) : scan.channelDirectory.get(target.channelId)?.muted)
@@ -348,7 +355,7 @@ function collectCandidates(previous: ChatDeliveryState | undefined, scan: Prepar
   }
   for (const { message, channelId } of scan.observedMessages.values()) {
     const { id: messageId, threadId } = message;
-    const pending = byMessage.get(messageId);
+    const pending = candidateFor(messageId);
     if (!pending && (message.status !== 'unread' || scan.channelDirectory.get(channelId)?.muted)) continue;
     if (
       pending &&
@@ -362,6 +369,7 @@ function collectCandidates(previous: ChatDeliveryState | undefined, scan: Prepar
     candidate.message = message;
     byMessage.set(messageId, candidate);
   }
+  for (const [id, work] of saved) if (!byMessage.has(id)) byMessage.set(id, { target: work.target, saved: work });
   return byMessage;
 }
 
@@ -426,7 +434,7 @@ function compareHistory(
 }
 
 function resolveMessage(
-  { target, rule, seenInChannel, unreadConflict }: ChatWork,
+  { target, rule, seenInChannel, unreadConflict, confirmedHistoryAt }: ChatWork,
   scan: PreparedChatDelivery,
   message?: ChatHistoryMessage
 ): Outcome {
@@ -460,7 +468,17 @@ function resolveMessage(
       : compareHistory(messageId, rule, confirmation.order, confirmation.createdAtMs);
   }
   if (rule.kind === 'unread-notice') return 'deliver';
-  if (!message) return 'wait';
+  if (!message) {
+    // A complete history missing the message or an unavailable read marker
+    // cannot confirm rollover. Independent threads use their own check above.
+    return seenInChannel &&
+      confirmedHistoryAt !== undefined &&
+      channel?.readThrough !== undefined &&
+      channel.unreadCount &&
+      scan.channels.get(channelId)?.coverage === 'bounded'
+      ? 'deliver'
+      : 'wait';
+  }
   if (rule.kind === 'confirm-message') return 'deliver';
   return compareHistory(
     messageId,
@@ -470,62 +488,90 @@ function resolveMessage(
   );
 }
 
-function deliveryTime({ notice, message, target }: Evidence, scan: PreparedChatDelivery) {
+function deliveryTime({ notice, message, target, saved }: Evidence, scan: PreparedChatDelivery) {
   if (notice?.createdAt) return notice.createdAt;
   const thread = target.kind === 'thread' && scan.confirmations.get(target.messageId);
-  const time = message?.createdAtMs ?? (thread && thread.status === 'confirmed' ? thread.createdAtMs : undefined);
-  return time === undefined ? null : new Date(time).toJSON();
+  const time =
+    message?.createdAtMs ??
+    (thread && thread.status === 'confirmed' ? thread.createdAtMs : undefined) ??
+    saved?.confirmedHistoryAt;
+  return time == null ? null : new Date(time).toJSON();
 }
 
-export function decideChatDelivery(
+export function planChatDelivery(
   previous: ChatDeliveryState | undefined,
   observation: ChatDeliveryScan,
   known: ReadonlySet<string>
 ) {
   const scan = 'observedMessages' in observation ? observation : prepareChatDelivery(observation);
   const state = advanceBoundaries(previous, scan);
-  const settled = new Set<string>();
-  const rows: NotificationDeliveryRow[] = [];
+  const entries: { candidate: Evidence; next: ChatWork; outcome: Outcome }[] = [];
   const work: ChatWork[] = [];
   const toConfirm: ChatThreadTarget[] = [];
   const candidates = collectCandidates(previous, scan);
-  let overflow = false;
   let position = 0;
-  let historyCount = 0;
-  if (!previous && state) for (const item of scan.unlocated) settled.add(receipt(item.messageId));
+  let waiting = 0;
   for (const candidate of candidates.values()) {
     const { target, saved, message } = candidate;
     const id = receipt(target.messageId);
-    // Keep the same bounded window on replay. Otherwise an evicted receipt
-    // outside it could displace another and trigger the same digest every poll.
-    if (message || candidate.notice) position++;
-    if (position > NOTIFICATION_RECEIPT_LIMIT && !saved) {
-      overflow = true;
-      continue;
-    }
-    if (known.has(id)) {
-      settled.add(id);
-      continue;
-    }
-    if (!state) continue;
+    const visible = message || candidate.notice;
+    // Keep the same bounded receipt window on replay. Previously saved work
+    // still waiting on evidence can yield its slot to a deliverable message.
+    if (visible) position++;
+    const beyondWindow = !saved && position > NOTIFICATION_RECEIPT_LIMIT;
+    if (beyondWindow && position - waiting > NOTIFICATION_RECEIPT_LIMIT) continue;
+    if (known.has(id) || !state) continue;
     const rule = deliveryRule(candidate, previous, state);
     const next: ChatWork = { target, rule, ...(message || saved?.seenInChannel ? { seenInChannel: true } : {}) };
     if (!message && (candidate.notice?.unread === 'conflict' || saved?.unreadConflict)) next.unreadConflict = true;
+    if (!message && target === saved?.target && saved.confirmedHistoryAt !== undefined && !next.unreadConflict)
+      next.confirmedHistoryAt = saved.confirmedHistoryAt;
     const outcome = resolveMessage(next, scan, message);
-    // Charge new history only when it can be delivered or seeds the initial
-    // baseline. Staging a pending row between planning and commit must not
-    // open a second batch, and unresolved channels cannot block another one.
-    if (message && !candidate.notice && (!previous || outcome === 'deliver') && ++historyCount > limit) {
-      if (saved) state.pending.push(next);
-      overflow = true;
-      continue;
-    }
-    if (outcome === 'wait' || outcome === 'confirm') {
-      state.pending.push(next);
-      if (outcome === 'confirm' && target.kind === 'thread') toConfirm.push(target);
-    } else {
+    if (visible && saved && outcome === 'wait') waiting++;
+    if (beyondWindow && outcome !== 'deliver') continue;
+    if (outcome === 'absorb') next.rule = skip;
+    if (outcome === 'confirm' && target.kind === 'thread') toConfirm.push(target);
+    if (!candidate.notice && target.kind === 'channel' && message && outcome === 'deliver')
+      next.confirmedHistoryAt = message.createdAtMs ?? null;
+    entries.push({ candidate, next, outcome });
+    if (
+      previous &&
+      (outcome !== 'absorb' || saved) &&
+      (target !== saved?.target ||
+        next.rule !== saved.rule ||
+        next.seenInChannel !== saved.seenInChannel ||
+        next.unreadConflict !== saved.unreadConflict ||
+        next.confirmedHistoryAt !== saved.confirmedHistoryAt)
+    )
+      work.push(next);
+  }
+  function finish() {
+    const settled = new Set<string>(!previous && state ? scan.unlocated : []);
+    const rows: NotificationDeliveryRow[] = [];
+    const pending: ChatWork[] = [];
+    let overflow = position > NOTIFICATION_RECEIPT_LIMIT;
+    let historyCount = 0;
+    for (const { candidate, next, outcome } of entries) {
+      const { messageId } = next.target;
+      const result =
+        outcome === 'confirm' && scan.confirmations.has(messageId)
+          ? resolveMessage(next, scan, candidate.message)
+          : outcome;
+      // Only eligible history consumes this batch. Stage it before presenting
+      // so native failure cannot drop it when the next three pages move on.
+      const history = !candidate.notice && (candidate.message || next.confirmedHistoryAt !== undefined);
+      if (history && (!previous || result === 'deliver') && ++historyCount > limit) {
+        overflow = true;
+        if (previous) pending.push(next);
+        continue;
+      }
+      if (result === 'wait' || result === 'confirm') {
+        pending.push(next);
+        continue;
+      }
+      const id = receipt(messageId);
       settled.add(id);
-      if (outcome === 'deliver')
+      if (result === 'deliver')
         rows.push({
           id,
           source: 'linuxdo',
@@ -535,17 +581,12 @@ export function decideChatDelivery(
           createdAt: deliveryTime(candidate, scan)
         });
     }
-    if (outcome === 'absorb') next.rule = skip;
-    if (
-      previous &&
-      (outcome !== 'absorb' || saved) &&
-      (target !== saved?.target ||
-        next.rule !== saved.rule ||
-        next.seenInChannel !== saved.seenInChannel ||
-        next.unreadConflict !== saved.unreadConflict)
-    )
-      work.push(next);
+    for (const id of scan.retained) if (known.has(id)) settled.add(id);
+    return { state: state && { ...state, pending }, settled, rows, work, toConfirm, overflow };
   }
-  for (const id of scan.retained.values()) if (known.has(id)) settled.add(id);
-  return { state, settled, rows, work, toConfirm, overflow };
+  return { work, toConfirm, finish };
+}
+
+export function decideChatDelivery(...args: Parameters<typeof planChatDelivery>) {
+  return planChatDelivery(...args).finish();
 }

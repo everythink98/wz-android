@@ -10,9 +10,9 @@ import {
   chatDeliveryStateSchema,
   decideChatDelivery,
   isChatReceipt,
+  planChatDelivery,
   type ChatDeliveryScan,
-  type ChatDeliveryState,
-  type ChatWork
+  type ChatDeliveryState
 } from '@/domain/notifications/chatDelivery';
 import { recordDiagnosticError } from '@/platform/diagnostics/diagnostics';
 
@@ -311,6 +311,17 @@ export function clearNotificationSourceForContentDisable(
   });
 }
 
+// Only these validated, persisted fields affect the chat decision. A concurrent
+// unread-count update need not rebuild it, a changed baseline or receipt must.
+function chatProgress(source: NotificationSourceState) {
+  return JSON.stringify([
+    source.identityKey,
+    source.baselineReady,
+    source.chat,
+    source.deliveredIds.filter(isChatReceipt)
+  ]);
+}
+
 export function advanceNotificationDelivery(
   previous: NotificationSourceState | undefined,
   identityKey: string,
@@ -336,7 +347,12 @@ export function advanceNotificationDelivery(
   }
   const existingChat = baselineReady ? previous?.chat : undefined;
   const linuxDo = identityKey.startsWith('linuxdo:');
-  const chatDelivery = chat && linuxDo ? decideChatDelivery(existingChat, chat, known) : undefined;
+  const chatDelivery =
+    chat && linuxDo
+      ? chat.prepared && previous && !identityChanged && chat.prepared.progress === chatProgress(previous)
+        ? chat.prepared.decision
+        : decideChatDelivery(existingChat, chat, known)
+      : undefined;
   const delivered = new Set<string>();
   const newIds: string[] = [];
   for (const id of scannedIds) {
@@ -379,7 +395,9 @@ export interface NotificationDeliveryCommit {
 export interface NotificationDeliveryScanFields {
   lastSuccessAt: string;
   flow?: 'foreground' | 'background';
-  chat?: ChatDeliveryScan;
+  chat?: ChatDeliveryScan & {
+    prepared?: { progress: string; decision: ReturnType<typeof decideChatDelivery> };
+  };
   nodeSeekCountOnly?: boolean;
 }
 
@@ -596,18 +614,23 @@ export function recordNotificationSnapshot(
   });
 }
 
-export function rememberChatDeliveryWork(
+export async function rememberChatDeliveryWork(
   scope: NotificationDeliveryScope,
-  work: readonly ChatWork[],
+  observation: ChatDeliveryScan,
   assertCurrent: () => Promise<unknown>
 ) {
-  return updateNotificationState(async (current) => {
+  let plan: ReturnType<typeof planChatDelivery> | undefined;
+  const staged = await updateNotificationState(async (current) => {
     const source = current.sources.linuxdo;
-    if (!source.chat || !notificationDeliveryAllowed(current, 'linuxdo', scope)) return current;
+    if (!notificationDeliveryAllowed(current, 'linuxdo', scope)) return current;
     await assertCurrent();
-    const chat = addChatWork(source.chat, work, new Set(source.deliveredIds));
-    return chat === source.chat ? current : replaceSourceState(current, 'linuxdo', { ...source, chat });
+    const known = new Set(source.baselineReady ? source.deliveredIds : undefined);
+    plan = planChatDelivery(source.chat, observation, known);
+    if (!source.chat || !plan.work.length) return current;
+    const chat = addChatWork(source.chat, plan.work, known);
+    return replaceSourceState(current, 'linuxdo', { ...source, chat });
   });
+  if (plan) return { ...plan, progress: chatProgress(staged.sources.linuxdo) };
 }
 
 export const notificationWorkerStore = {

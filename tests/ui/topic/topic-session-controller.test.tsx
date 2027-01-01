@@ -1132,9 +1132,9 @@ describe('topic query controller', () => {
         await waitForReplies(hook, [firstReply]);
         if (entry === 'previous-page') {
           await actAndWait(() =>
-            expect(hook.result.current.controller.requestReplyLocation({ commentId: 135, floor: 35 })).resolves.toBe(
-              'window-ready'
-            )
+            expect(
+              hook.result.current.controller.requestLocation({ kind: 'reply', target: { commentId: 135, floor: 35 } })
+            ).resolves.toBe('window-ready')
           );
           await waitForReplies(hook, [anchorReply]);
           await actAndWait(() =>
@@ -1154,7 +1154,7 @@ describe('topic query controller', () => {
                   ? controller.loadMoreReplies()
                   : entry === 'previous-page'
                     ? controller.loadPreviousReplies()
-                    : controller.requestReplyLocation({ floor: 25, commentId: 125 });
+                    : controller.requestLocation({ kind: 'reply', target: { floor: 25, commentId: 125 } });
           await expect(outcome).resolves.toBe('verification-required');
         });
       }
@@ -1219,9 +1219,9 @@ describe('topic query controller', () => {
     });
     await waitForReplies(hook, [firstReply]);
     await actAndWait(() =>
-      expect(hook.result.current.controller.requestReplyLocation({ commentId: 125, floor: 25 })).resolves.toBe(
-        'verification-required'
-      )
+      expect(
+        hook.result.current.controller.requestLocation({ kind: 'reply', target: { commentId: 125, floor: 25 } })
+      ).resolves.toBe('verification-required')
     );
     const [site, , ticket] = verify.mock.calls[0];
     expect(site).toBe('nodeseek');
@@ -1336,7 +1336,7 @@ describe('topic query controller', () => {
     });
     await waitForReplies(hook, detail.replies);
     const { commands } = hook.result.current.session;
-    const { requestReplyLocation, toggleReplyQuote } = hook.result.current.controller;
+    const { requestLocation, toggleReplyQuote } = hook.result.current.controller;
     const settings = createEmptyReaderData().settings;
     const theme = createTheme(settings);
     const mediaSessionIdentity = 'nodeseek:0';
@@ -1383,7 +1383,7 @@ describe('topic query controller', () => {
         hook.result.current.session.commands.composer.changeSnapshot(nonEmptyRichSnapshot(index + 1, draft))
       );
       const { controller, session } = hook.result.current;
-      expect(controller.requestReplyLocation).toBe(requestReplyLocation);
+      expect(controller.requestLocation).toBe(requestLocation);
       expect(controller.toggleReplyQuote).toBe(toggleReplyQuote);
       expect(session.commands.composer.replyToFloor).toBe(commands.composer.replyToFloor);
       expect(session.state.replyContent).toBe(draft);
@@ -1495,15 +1495,9 @@ describe('topic query controller', () => {
       nextOffset: order === 'newest' ? 0 : null,
       totalCount: 21
     }));
-    let location: TopicLocationTarget | undefined;
-    const onReplyLocationResolved = jest.fn((target: TopicLocationTarget) => {
-      location = target;
-    });
     const hook = await renderTopicController({
       topic,
-      getLocation: () => location,
-      readGateway: { getTopic, getReplies },
-      onReplyLocationResolved
+      readGateway: { getTopic, getReplies }
     });
     await waitForTopicDetail(hook, detail);
     await act(async () => hook.result.current.session.commands.view.changeReplyOrder(order));
@@ -1537,8 +1531,7 @@ describe('topic query controller', () => {
     expect(hook.result.current.controller.topicReplies).toEqual(items);
     expect(hook.result.current.controller.topicDetail?.replyCount).toBe(21);
     expect(appQueryClient.getQueryState(otherKey)?.isInvalidated).toBe(true);
-    expect(onReplyLocationResolved).toHaveBeenCalledTimes(1);
-    expect(onReplyLocationResolved).toHaveBeenCalledWith({
+    expect(hook.result.current.controller.readingEntry.location).toEqual({
       kind: 'reply',
       target: expect.objectContaining({ commentId: 121, floor: 21 })
     });
@@ -1568,11 +1561,9 @@ describe('topic query controller', () => {
         nextPage: null
       };
     });
-    const onReplyLocationResolved = jest.fn();
     const hook = await renderTopicController({
       topic,
-      readGateway: { getTopic, getReplies },
-      onReplyLocationResolved
+      readGateway: { getTopic, getReplies }
     });
     await waitForReplies(hook, detail.replies);
     getTopic.mockClear();
@@ -1597,7 +1588,7 @@ describe('topic query controller', () => {
     expect(getTopic).not.toHaveBeenCalled();
     expect(getReplies).toHaveBeenCalledTimes(failure === 'missing' ? 0 : 1);
     expect(hook.result.current.controller.topicReplies).toEqual(detail.replies);
-    expect(onReplyLocationResolved).not.toHaveBeenCalled();
+    expect(hook.result.current.controller.readingEntry.location).toBeUndefined();
     expect(events).toContainEqual(
       expect.objectContaining({
         traceId: trace.traceId,

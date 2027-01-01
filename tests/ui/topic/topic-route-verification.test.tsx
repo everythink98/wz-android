@@ -153,7 +153,7 @@ async function mount(
   const navigationRef = createNavigationContainerRef<RootStackParamList>();
   const readerCommit = jest.fn<void, Parameters<TopicRouteRuntimeValue['reader']['commit']>>();
   // The stored account only supplies an identity to check, including after a pending handoff.
-  await saveAccountSessionSnapshot(linuxDoSnapshot(), () => true);
+  await saveAccountSessionSnapshot(linuxDoSnapshot(), { isCurrent: () => true, completeHandoff: true });
   await savePendingAccountMigrations([]);
   let challenged = true;
   const requests: string[] = [];
@@ -232,6 +232,7 @@ async function mount(
       appActive: active,
       contentWidth: 360,
       ensureNetworkProxyReady: async () => undefined,
+      getReadRouteSignal: async () => new AbortController().signal,
       fetcher,
       networkProxyWebViewBlockMessage: '',
       nodeSeekMediaUserAgent: '',
@@ -247,7 +248,7 @@ async function mount(
       >
         <TopicRouteRuntimeProvider value={runtime}>
           <NavigationContainer ref={navigationRef}>
-            <Stack.Navigator screenOptions={{ headerShown: false, animation: 'none' }}>
+            <Stack.Navigator screenOptions={{ headerShown: false, animation: 'none', freezeOnBlur: true }}>
               <Stack.Screen
                 name="Topic"
                 component={TopicRoute}
@@ -333,12 +334,7 @@ const loadNextReplies = () => act(() => read().loadMoreReplies({ silent: true })
 const replyStream = (length: number) => Array.from({ length }, (_, index) => 100 + index);
 const deletedPost = (id: number) => ({ ...replyPost(id), deleted_at: '2026-05-20T00:03:00.000Z', user_deleted: true });
 
-it.each([
-  { filter: 'author', resume: 2, hidden: true },
-  { filter: 'query', resume: 2, hidden: true },
-  { filter: 'author', resume: 3, hidden: false },
-  { filter: 'none', resume: 2, hidden: false }
-])('[TOPIC-01, TOPIC-03] respects $filter on account recovery at floor $resume', async ({ filter, resume, hidden }) => {
+async function mountRestoredEntry(resume?: number, entry?: RootStackParamList['Topic']) {
   const posts = [body.post_stream.posts[0], replyPost(101), { ...replyPost(102), username: 'alice' }];
   const check = async () => Response.json({ current_user: { id: 1, username: 'alice' } });
   await mount(
@@ -347,33 +343,48 @@ it.each([
         ...body,
         archetype: 'regular',
         posts_count: posts.length,
-        last_read_post_number: resume - 1,
+        last_read_post_number: resume && resume - 1,
         highest_post_number: posts.length,
         post_stream: { stream: replyStream(posts.length), posts }
       }),
     undefined,
     check,
-    undefined,
+    entry,
     'restored'
   );
   await waitFor(() => expect(visibleReplyIds()).toEqual([101, 102]));
-  const mounts = mockTopicScreenMount.mock.calls.length;
   const session = () => mockTopicScreenProps!.session;
-  if (filter === 'author') await act(() => session().commands.view.changeReplyFilter('author'));
-  if (filter === 'query') {
+  async function search() {
     await act(() => session().commands.view.changeCommentQuery('102'));
     await waitFor(() => expect(session().state.debouncedCommentQuery).toBe('102'));
   }
+  async function confirm() {
+    const account = mockTopicScreenProps!.chrome.accountCheck!;
+    await act(async () => {
+      await account.reconcile(account.session.site);
+    });
+    await waitFor(() => {
+      expect(mockTopicScreenProps!.actions.decisionFor({ action: 'reply' }).allowed).toBe(true);
+      expect(visibleReplyIds()).toEqual([101, 102]);
+      expect(read().readingEntry.ready).toBe(true);
+    });
+  }
+  return { session, search, confirm };
+}
+
+it.each([
+  { filter: 'author', resume: 2, hidden: true },
+  { filter: 'query', resume: 2, hidden: true },
+  { filter: 'author', resume: 3, hidden: false },
+  { filter: 'none', resume: 2, hidden: false }
+])('[TOPIC-01, TOPIC-03] respects $filter on account recovery at floor $resume', async ({ filter, resume, hidden }) => {
+  const { session, search, confirm } = await mountRestoredEntry(resume);
+  const mounts = mockTopicScreenMount.mock.calls.length;
+  if (filter === 'author') await act(() => session().commands.view.changeReplyFilter('author'));
+  if (filter === 'query') await search();
   const filters = session().state.filters;
-  const account = mockTopicScreenProps!.chrome.accountCheck!;
-  await act(async () => {
-    await account.reconcile(account.session.site);
-  });
-  await waitFor(() => {
-    expect(read().readingRuntime?.state()[topic.id]?.server.lastReadPostNumber).toBe(resume - 1);
-    expect(visibleReplyIds()).toEqual([101, 102]);
-    expect(read().readingEntry.ready).toBe(true);
-  });
+  await confirm();
+  expect(read().readingRuntime?.state()[topic.id]?.server.lastReadPostNumber).toBe(resume - 1);
   if (!hidden) {
     await waitFor(() => expect(read().readingEntry.targetReplyKey).toBe('comment:' + (resume + 99)));
     expect(read().readingEntry.canShowTopic).toBe(false);
@@ -385,6 +396,82 @@ it.each([
   await act(() => session().commands.view.clearReplyFilters());
   expect(read().readingEntry.location).toBeUndefined();
 });
+
+it.each(['link', 'entry'] as const)(
+  '[TOPIC-01, TOPIC-03] keeps a completed %s jump consumed when the account is confirmed',
+  async (origin) => {
+    const location = { kind: 'reply', target: { floor: 2 } } as const;
+    const { session, search, confirm } = await mountRestoredEntry(
+      undefined,
+      origin === 'entry' ? { topic, location } : undefined
+    );
+    if (origin === 'link') {
+      await act(() => {
+        mockTopicScreenProps!.html.htmlRenderersProps.a?.onPress?.(
+          { stopPropagation: jest.fn() } as never,
+          'https://linux.do/t/42/2',
+          {} as never,
+          {} as never
+        );
+      });
+    }
+    await waitFor(() => expect(read().readingEntry.targetReplyKey).toBe('comment:101'));
+    await act(() => read().readingEntry.onViewportConfirmed());
+    await search();
+    await confirm();
+    expect(session().state.filters.commentQuery).toBe('102');
+    expect(read().readingEntry.location).toBeUndefined();
+    expect(read().readingEntry.canShowTopic).toBe(true);
+  }
+);
+
+it.each([false, undefined])(
+  '[TOPIC-01, TOPIC-03] keeps descending rows and cursors on return with new reading data (private: %s)',
+  async (isPrivateMessage) => {
+    const stream = replyStream(86);
+    const { account, navigationRef } = await mount(
+      async (input) => {
+        const url = new URL(input);
+        if (url.pathname === '/t/42/posts.json') {
+          const posts = url.searchParams.getAll('post_ids[]').map(Number).map(replyPost);
+          return jsonTextResponse({ post_stream: { posts } });
+        }
+        const centered = url.pathname === '/t/42/40.json';
+        const ids = centered ? stream.slice(30, 50) : stream.slice(0, 20);
+        return jsonTextResponse({
+          ...body,
+          archetype: 'regular',
+          posts_count: stream.length,
+          highest_post_number: stream.length,
+          post_stream: { stream, posts: ids.map(replyPost) }
+        });
+      },
+      undefined,
+      undefined,
+      { topic: { ...topic, isPrivateMessage } },
+      'restored'
+    );
+    await waitFor(() => expect(visibleReplyIds()?.[0]).toBe(101));
+    await act(() => mockTopicScreenProps!.session.commands.view.changeReplyOrder('newest'));
+    await waitFor(() => expect(visibleReplyIds()?.[0]).toBe(185));
+    await act(() => read().readingEntry.onViewportConfirmed());
+    // Fabric retains the screen immediately below the top. Cover Topic twice.
+    await act(() => navigationRef.navigate('User', { user: testForumUser('linuxdo', '1', 'alice') }));
+    await act(() => navigationRef.navigate('ReadingSettings'));
+    // Let the native stack's deferred freeze run before the account changes.
+    await act(() => new Promise<void>((resolve) => setTimeout(resolve, 0)));
+    await confirmFixtureAccounts(account, 'linuxdo');
+    const reading = account().read.readGateway.reading;
+    reading.observe([{ topicId: topic.id, lastReadPostNumber: 39, highestPostNumber: 86 }], reading.startRequest());
+    await act(() => navigationRef.goBack());
+    await act(() => navigationRef.goBack());
+    await waitFor(() => expect(read().readingEntry.targetReplyKey).toBe('comment:139'));
+    await act(() => read().readingEntry.onViewportConfirmed());
+    expect(visibleReplyIds()).toEqual(stream.slice(30, 50).reverse());
+    await loadNextReplies();
+    expect(visibleReplyIds()).toEqual(stream.slice(1, 50).reverse());
+  }
+);
 
 function mountReplyWindow(
   stream: number[],
@@ -1090,7 +1177,7 @@ it.each(['whole', 'manual', 'edge', 'target', 'partial'] as const)(
     restricted = true;
     if (mode === 'whole') await act(() => read().refreshWholeTopic());
     else if (mode === 'edge') await loadNextReplies();
-    else if (mode === 'target') await actAndWait(() => read().requestReplyLocation({ floor: 3 }));
+    else if (mode === 'target') await actAndWait(() => read().requestLocation({ kind: 'reply', target: { floor: 3 } }));
     else if (mode === 'partial') await act(() => read().retryReplies());
     else await act(() => read().refreshTopicReplies());
     expect(requests.slice(before).filter((url) => url.includes('/t/42'))).toHaveLength(1);
@@ -1150,7 +1237,7 @@ it.each(['manual', 'whole', 'target'] as const)(
     await waitFor(() => expect(visibleReplyIds()).toEqual([101]));
     refresh = true;
     if (mode === 'whole') await act(() => read().refreshWholeTopic());
-    else if (mode === 'target') await actAndWait(() => read().requestReplyLocation({ floor: 4 }));
+    else if (mode === 'target') await actAndWait(() => read().requestLocation({ kind: 'reply', target: { floor: 4 } }));
     else await act(() => read().refreshTopicReplies());
     expect(read().topicDetail?.accessRequirement?.type).toBe('permission');
     expect(visibleReplyIds()).toEqual([]);
@@ -1221,10 +1308,10 @@ it('rejects the previous prepend when a later jump changes its upper bound (TOPI
     return jsonTextResponse({ ...body, posts_count: stream.length, post_stream: { stream, posts } });
   });
   await waitFor(() => expect(visibleReplyIds()).toEqual([101]));
-  await actAndWait(() => read().requestReplyLocation({ floor: 11 }));
+  await actAndWait(() => read().requestLocation({ kind: 'reply', target: { floor: 11 } }));
   await waitFor(() => expect(visibleReplyIds()).toEqual([110]));
   const previous = read().loadPreviousReplies;
-  await actAndWait(() => read().requestReplyLocation({ floor: 21 }));
+  await actAndWait(() => read().requestLocation({ kind: 'reply', target: { floor: 21 } }));
   await waitFor(() => expect(visibleReplyIds()).toEqual([120]));
   await actAndWait(() => expect(previous()).resolves.toBe('stale'));
   await act(() => read().loadPreviousReplies());
@@ -1441,7 +1528,9 @@ it('closes reply reads and writes after the saved opening is denied, then restor
   await actAndWait(() => expect(oldActions.loadMoreReplies({ silent: true })).resolves.toBe('stale'));
   await actAndWait(() => expect(oldActions.loadPreviousReplies({ silent: true })).resolves.toBe('stale'));
   await actAndWait(() => expect(oldActions.refreshTopicReplies()).resolves.toBe('stale'));
-  await actAndWait(() => expect(oldActions.requestReplyLocation({ floor: 50 })).resolves.toBe('stale'));
+  await actAndWait(() =>
+    expect(oldActions.requestLocation({ kind: 'reply', target: { floor: 50 } })).resolves.toBe('stale')
+  );
   expect(denied.replyNextCursor).toBeUndefined();
   expect(denied.replyPreviousCursor).toBeUndefined();
   expect(denied.topicReplies).toEqual([]);
@@ -1602,7 +1691,7 @@ it('cancels a long-image export when opening login revokes private topic reads a
   } finally {
     capture.resolve(captured);
     await view.unmount();
-    await saveAccountSessionSnapshot(linuxDoSnapshot(), () => true);
+    await saveAccountSessionSnapshot(linuxDoSnapshot(), { isCurrent: () => true, completeHandoff: true });
   }
 });
 

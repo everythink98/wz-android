@@ -352,7 +352,7 @@ describe('notification background task account handoff', () => {
       expectNoCalls({ reconcile: mocks.reconcile, ...delivery });
       expect((await loadNotificationState()).sources[source]).toEqual(previous);
 
-      await saveAccountSessionSnapshot(snapshot, () => true);
+      await saveAccountSessionSnapshot(snapshot, { isCurrent: () => true, completeHandoff: true });
       await expectDelivery(source);
     }
   );

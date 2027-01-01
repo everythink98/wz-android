@@ -123,7 +123,6 @@ function EnabledTopicRoute({ navigation, route, runtime }: TopicRouteProps & { r
     runtime.account.reconcileAccountStatus
   );
   const topicScrollRef = useRef<FlashListRef<TopicListItem> | null>(null);
-  const locationRequestIdRef = useRef(route.params.locationRequestId ?? 0);
   const accountScope =
     topic.source === 'v2ex'
       ? ''
@@ -157,7 +156,7 @@ function EnabledTopicRoute({ navigation, route, runtime }: TopicRouteProps & { r
   });
   const {
     state: { replyComposerIntent, replyEditRecovery, selectedTopic },
-    commands: { composer: topicComposer, position }
+    commands: { composer: topicComposer }
   } = topicSession;
   const openTopicRoute = useCallback(
     (nextTopic: Topic, location?: TopicLocationTarget) => {
@@ -183,15 +182,6 @@ function EnabledTopicRoute({ navigation, route, runtime }: TopicRouteProps & { r
   const stableOpenUser = useLatestCallback((user: UserReference) => {
     if (navigation.isFocused()) navigation.push('User', { user });
   });
-  const requestTopicLocation = useCallback(
-    (location: TopicLocationTarget, origin: 'reader' | 'receipt') => {
-      if (!navigation.isFocused()) return;
-      if (origin === 'reader') position.interact();
-      locationRequestIdRef.current = Math.max(locationRequestIdRef.current, route.params.locationRequestId ?? 0) + 1;
-      navigation.setParams({ location, locationRequestId: locationRequestIdRef.current });
-    },
-    [navigation, position, route.params.locationRequestId]
-  );
   const linuxDoSession = runtime.account.sessionViewModels.linuxdo;
   const topicController = useTopicController({
     focused,
@@ -204,17 +194,16 @@ function EnabledTopicRoute({ navigation, route, runtime }: TopicRouteProps & { r
     notify: runtime.notify,
     onRetryIdentityStatus: runtime.account.reconcileAccountStatus,
     onOpenTopic: openTopicRoute,
-    onReplyLocationResolved: (target) => requestTopicLocation(target, 'receipt'),
     readerData: runtime.reader.data,
     requestReadVerification: runtime.account.requestReadVerification,
     showYaohuoLogin: runtime.account.showYaohuoLogin,
     readGateway: runtime.account.readGateway,
     location: route.params.location,
-    locationRequestId: route.params.locationRequestId,
     topicSession
   });
   const {
     foreground,
+    requestLocation,
     openTopic,
     refreshTopicReplies,
     refreshWholeTopic,
@@ -235,12 +224,12 @@ function EnabledTopicRoute({ navigation, route, runtime }: TopicRouteProps & { r
   const openTopicDestination = useCallback(
     (nextTopic: Topic, location?: TopicLocationTarget) => {
       if (location && nextTopic.source === topic.source && nextTopic.id === topic.id) {
-        if (foreground.isCurrent()) requestTopicLocation(location, 'reader');
+        if (navigation.isFocused()) void requestLocation(location);
         return;
       }
       openRelatedTopic(nextTopic, location);
     },
-    [foreground, openRelatedTopic, requestTopicLocation, topic.id, topic.source]
+    [navigation, openRelatedTopic, requestLocation, topic.id, topic.source]
   );
   const topicLayoutDetail = useStableTopicLayoutDetail(topicDetail);
   const mediaSessionIdentity = useForumMediaSessionIdentity(topic.source);
@@ -386,6 +375,7 @@ function EnabledTopicRoute({ navigation, route, runtime }: TopicRouteProps & { r
     showLinuxDoVerification: runtime.account.showLinuxDoVerification,
     ensureWritableSession: runtime.account.ensureWritableSession,
     fetcher: runtime.fetcher,
+    getReadRouteSignal: runtime.getReadRouteSignal,
     isWritableSessionTicketCurrent: runtime.account.isWritableSessionTicketCurrent,
     getNodeSeekUserAgent: runtime.account.getNodeSeekUserAgent,
     ensureNodeImageApiKey: runtime.account.ensureNodeImageApiKey,

@@ -323,10 +323,9 @@ export function useLinuxDoCreditAuthController({
       document,
       generation: attempt?.ticket.generation ?? 0,
       webViewRef: attempt?.webViewRef ?? createRef<WebView>(),
-      close: (reason?: 'success') =>
-        attempt && isSameAuthTicket(attempt.ticket, opening(auth.current.state)?.ticket)
-          ? close(reason)
-          : Promise.resolve(),
+      close: () =>
+        attempt && isSameAuthTicket(attempt.ticket, opening(auth.current.state)?.ticket) ? close() : Promise.resolve(),
+      complete: () => (ownsDocument() ? close('success') : Promise.resolve()),
       retry() {
         if (state.phase !== 'failed' || auth.current.state !== state) return;
         state.attempt.controller.abort();

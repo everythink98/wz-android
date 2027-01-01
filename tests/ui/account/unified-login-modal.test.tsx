@@ -241,6 +241,15 @@ function sendCenterCommand(runtime: LoginFixture['runtime'], command: CenterComm
   return actAndWait(() => runtime().center.handleAccountCenterCommand(command));
 }
 
+function openNodeSeekFromCenter(runtime: LoginFixture['runtime']) {
+  const entry = createSiteAccountViews(
+    runtime().read.accountSessionViewModels,
+    runtime().center.credentials.credentialSummaries
+  ).find((item) => item.site === 'nodeseek')?.primaryCommand;
+  if (!entry) throw new Error('Missing NodeSeek account action');
+  return sendCenterCommand(runtime, entry);
+}
+
 function openFixtureLogin(runtime: LoginFixture['runtime'], site: LoginSite, message?: string) {
   return sendCenterCommand(runtime, { type: 'open-login', site, ...(message ? { message } : {}) });
 }
@@ -447,6 +456,24 @@ describe('linux.do login close and cookie handoff', () => {
     expect(mockMountedWebViews.size).toBe(0);
   });
 
+  it('retries a rejected login handoff in the modal without reporting a failed account probe', async () => {
+    await seedAnonymousAccount('linuxdo');
+    const probe = jest.fn<Fetcher>(async () => linuxDoUserJson({ id: 9, username: 'bob' }));
+    const ui = await renderUnifiedRuntime('linuxdo', probe);
+    const finish = await submitFixtureLogin('linuxdo', ui, 'bob');
+    jest.mocked(setLinuxDoCookieResponseBarrier).mockRejectedValueOnce(new Error('交接失败测试'));
+    await finish({ outcome: 'discourse-session', userId: '9', username: 'bob' });
+
+    await ui.view.findByText('暂时无法确认登录状态：交接失败测试');
+    expect(ui.runtime().read.accountSessionViewModels.linuxdo.lastError).toBeUndefined();
+    expect(probe).not.toHaveBeenCalled();
+    expect(canReadPrivate(ui.runtime, 'linuxdo', 'linuxdo:bob')).toBe(false);
+    await fireEvent.press(ui.view.getByRole('button', { name: '重新核对当前账号' }));
+    await waitFor(() => expect(canReadPrivate(ui.runtime, 'linuxdo', 'linuxdo:bob')).toBe(true));
+    expect(probe).toHaveBeenCalledTimes(1);
+    expect(mountCount(submitWebView)).toBe(1);
+  });
+
   it.each(['restart', 'original verification page'] as const)(
     'settles immediate close according to initialization evidence after %s',
     async (entry) => {
@@ -471,7 +498,7 @@ describe('linux.do login close and cookie handoff', () => {
       if (entry === 'restart') {
         expect(probe).not.toHaveBeenCalled();
         expect(runtime().read.accountSessionViewModels.linuxdo.hasConfirmedAccount).toBe(false);
-        expect((await loadSnapshot('linuxdo'))?.handoffPending).toBe(true);
+        expect((await loadSnapshot('linuxdo'))?.handoffPending).toBe('choice');
         return;
       }
       await waitFor(() => expect(probe).toHaveBeenCalledTimes(1));
@@ -518,7 +545,7 @@ describe('linux.do login close and cookie handoff', () => {
 
     expect(probe).not.toHaveBeenCalled();
     expect(canReadPrivate(ui.runtime, 'linuxdo', 'linuxdo:alice')).toBe(false);
-    expect((await loadSnapshot('linuxdo'))?.handoffPending).toBe(true);
+    expect((await loadSnapshot('linuxdo'))?.handoffPending).toBe('choice');
   });
 
   it('waits for a new durable marker when login is reopened during the previous identity save', async () => {
@@ -638,6 +665,41 @@ describe('linux.do login close and cookie handoff', () => {
     }
   );
 
+  it.each(['github-oauth', 'session-init'] as const)(
+    'requires fresh page evidence after the network remounts the same %s attempt',
+    async (entry) => {
+      await seedAnonymousAccount('linuxdo');
+      const probe = jest.fn<Fetcher>(async () => linuxDoUserJson({ id: 9, username: 'bob' }));
+      const ui = await renderUnifiedRuntime('linuxdo', probe);
+      const proof = await readManagedCookieHeader('https://linux.do/');
+      const pending = Promise.withResolvers<typeof proof>();
+      const readProof = jest.fn(() => pending.promise);
+      const id = entry === 'github-oauth' ? 'login-webview' : 'linuxdo-session-init-webview';
+      jest.mocked(waitForLinuxDoLoginInitialization).mockImplementation(waitForActualLinuxDoInitialization);
+      try {
+        if (entry === 'github-oauth') await openLoginMethod(ui, 'linuxdo', entry);
+        else {
+          const finish = await submitFixtureLogin('linuxdo', ui, 'bob');
+          await finish({ outcome: 'discourse-session', userId: '9', username: 'bob' });
+        }
+        jest.mocked(readManagedCookieHeader).mockImplementationOnce(readProof);
+        await reportLinuxDoLoginPage(ui.view, '/latest', 'logged-in', true, id);
+        await waitFor(() => expect(readProof).toHaveBeenCalledTimes(1));
+        await ui.rerender({ webViewBlockMessage: '网络切换中' });
+        expect(ui.view.queryByTestId(id, { includeHiddenElements: true })).toBeNull();
+        await ui.rerender({ webViewBlockMessage: '' });
+        await ui.view.findByTestId(id, { includeHiddenElements: true });
+        expect(mountCount(id)).toBe(2);
+        await actResolveAndWait(pending, () => pending.promise, proof);
+        expect(probe).not.toHaveBeenCalled();
+        await reportLinuxDoLoginPage(ui.view, '/latest', 'logged-in', true, id);
+        await waitFor(() => expect(probe).toHaveBeenCalledTimes(1));
+      } finally {
+        pending.resolve(proof);
+      }
+    }
+  );
+
   it('holds the handoff when GitHub OAuth is closed while the native Cookie proof is pending', async () => {
     await seedLinuxDo();
     const cookies = Promise.withResolvers<{ status: 'ok'; header: string }>();
@@ -655,7 +717,7 @@ describe('linux.do login close and cookie handoff', () => {
 
       expect(probe).not.toHaveBeenCalled();
       expect(ui.runtime().read.accountSessionViewModels.linuxdo.hasConfirmedAccount).toBe(false);
-      expect((await loadSnapshot('linuxdo'))?.handoffPending).toBe(true);
+      expect((await loadSnapshot('linuxdo'))?.handoffPending).toBe('choice');
     } finally {
       cookies.resolve(proof);
     }
@@ -818,12 +880,7 @@ describe('Explicit login submission', () => {
 
     const { view, runtime, notify } = await renderUnifiedRuntime('nodeseek', fetcher);
     await waitFor(() => expect(runtime().center.credentials.credentialSummaries.nodeseek.hasCredential).toBe(true));
-    const entry = createSiteAccountViews(
-      runtime().read.accountSessionViewModels,
-      runtime().center.credentials.credentialSummaries
-    ).find((item) => item.site === 'nodeseek')?.primaryCommand;
-    if (!entry) throw new Error('Missing NodeSeek account action');
-    await sendCenterCommand(runtime, entry);
+    await openNodeSeekFromCenter(runtime);
     await waitFor(() => expect(view.getByTestId('inline-turnstile-webview')).toBeTruthy());
     expect(readForFill).not.toHaveBeenCalled();
     expect(view.getByTestId('custom-login-account-input').props.value).toBe('');
@@ -1044,7 +1101,9 @@ describe('Account confirmation requests', () => {
     ['check', 'reopen'],
     ['refresh', 'reopen'],
     ['clear', 'switch'],
-    ['clear', 'reload']
+    ['clear', 'reload'],
+    ['clear', 'network'],
+    ['check', 'network']
   ] as const)(
     'discards a delayed %s button from the previous site login document after %s',
     async (action, replacement) => {
@@ -1055,7 +1114,12 @@ describe('Account confirmation requests', () => {
       const tap = capturePress(view.getByTestId(`site-login-webview-${action}-button`));
       const refresh = () => fireEvent.press(view.getByTestId('site-login-webview-refresh-button'));
       if (replacement === 'reload') await refresh();
-      else {
+      else if (replacement === 'network') {
+        await ui.rerender({ webViewBlockMessage: '网络切换中' });
+        expect(view.queryByTestId('login-webview')).toBeNull();
+        await ui.rerender({ webViewBlockMessage: '' });
+        await view.findByTestId('login-webview');
+      } else {
         await fireEvent.press(view.getByTestId('unified-login-close'));
         await openLoginMethod(ui, replacement === 'switch' ? 'yaohuo' : 'nodeseek');
       }
@@ -1069,6 +1133,19 @@ describe('Account confirmation requests', () => {
       expect(mountCount('login-webview')).toBe(mounts + 1);
     }
   );
+
+  it.each(['github-oauth', 'browser-otp'])('ignores a delayed %s launch from a closed login form', async (method) => {
+    const openBrowserUrl = jest.fn(async () => ({ type: 'opened' }));
+    const { view, runtime } = await renderUnifiedRuntime('linuxdo', emptyJsonFetcher, { openBrowserUrl });
+    await openFixtureLogin(runtime, 'linuxdo');
+    const launch = capturePress(await view.findByTestId(`login-method-${method}`));
+    await fireEvent.press(view.getByTestId('unified-login-close'));
+    await openFixtureLogin(runtime, 'linuxdo');
+    await view.findByTestId('custom-login-form-view');
+    await act(async () => launch());
+    expect(openBrowserUrl).not.toHaveBeenCalled();
+    expect(view.getByTestId('custom-login-form-view')).toBeTruthy();
+  });
 
   it('honors the login close button when its opening changes steps before the event arrives', async () => {
     const ui = await renderUnifiedRuntime('nodeseek');
@@ -2176,7 +2253,7 @@ describe('Account center logout', () => {
         await view.findByTestId('linuxdo-session-init-webview', { includeHiddenElements: true });
         expect(fetcher.mock.calls.length).toBe(identityReads);
         expect(canReadPrivate(runtime, 'linuxdo', 'linuxdo:alice')).toBe(false);
-        expect((await loadSnapshot('linuxdo'))?.handoffPending).toBe(true);
+        expect((await loadSnapshot('linuxdo'))?.handoffPending).toBe('choice');
         await act(async () => initialization.resolve(true));
       }
       await waitFor(() => expect(runtime().read.accountSessionViewModels.linuxdo.hasConfirmedAccount).toBe(true));
@@ -2420,6 +2497,10 @@ describe('Account switching and recovery', () => {
       }
       expect(view.queryByText(/^确认使用 @/)).toBeNull();
       expect(view.getByText('检测登录')).toBeTruthy();
+      await fireEvent.press(view.getByTestId('unified-login-close'));
+      await sendCenterCommand(runtime, { type: 'check-site', site });
+      expect(canReadPrivate(runtime, site, `${site}:42`)).toBe(false);
+      await expect(runtime().write.ensureWritableSession(site)).rejects.toMatchObject({ reason: 'identity_pending' });
     } finally {
       identity.resolve(new Response(body));
     }
@@ -2545,13 +2626,16 @@ describe('Account switching and recovery', () => {
         await waitFor(() => expect(view.getByTestId('ambiguous-baseline-banner')).toBeTruthy());
         expect(view.getByText(/当前读取到的账号为 @carol/)).toBeTruthy();
         expect(revokeRequests).toHaveLength(0);
-        expect(await loadSnapshot('linuxdo')).toMatchObject({ handoffPending: true, identityTrust: 'unknown' });
+        expect(await loadSnapshot('linuxdo')).toMatchObject({ handoffPending: 'choice', identityTrust: 'unknown' });
 
         if (storageState === 'retry login') {
           await fireEvent.press(view.getByTestId('retry-ambiguous-account-button'));
           expect(view.queryByTestId('ambiguous-baseline-banner')).toBeNull();
           expect(view.getByTestId('custom-login-account-input')).toBeTruthy();
           expect(canReadPrivate(runtime, 'linuxdo', 'linuxdo:carol')).toBe(false);
+          await fireEvent.press(view.getByTestId('unified-login-close'));
+          expect(canReadPrivate(runtime, 'linuxdo', 'linuxdo:carol')).toBe(false);
+          expect((await loadSnapshot('linuxdo'))?.handoffPending).toBe('choice');
           return;
         }
 
@@ -2560,7 +2644,7 @@ describe('Account switching and recovery', () => {
           await view.findByTestId('login-confirmation-pending');
           expect(revokeRequests).toHaveLength(0);
           expect(canReadPrivate(runtime, 'linuxdo', 'linuxdo:carol')).toBe(false);
-          expect((await loadSnapshot('linuxdo'))?.handoffPending).toBe(true);
+          expect((await loadSnapshot('linuxdo'))?.handoffPending).toBe('choice');
           blockCompletion = false;
           await fireEvent.press(view.getByRole('button', { name: '重新核对当前账号' }));
         }
@@ -3252,7 +3336,7 @@ describe('UnifiedLoginModal routing, NodeSeek emailSignIn & deep-link intercepti
     expect(fetcher.mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(0);
   });
 
-  it.each(['same', 'other', 'new-account'] as const)(
+  it.each(['same', 'other', 'new-account', 'close', 'restart-close', 'storage-failure'] as const)(
     'rechecks the selected NodeSeek account after an email receipt without an identity (%s)',
     async (probe) => {
       await seedSiteAccount('nodeseek', '7', 'alice');
@@ -3261,11 +3345,37 @@ describe('UnifiedLoginModal routing, NodeSeek emailSignIn & deep-link intercepti
       const ticket = await runtime().write.ensureWritableSession('nodeseek');
       await openFixtureLogin(runtime, 'nodeseek');
       await fireEvent.press(await view.findByTestId('login-method-email'));
+      if (probe === 'storage-failure') {
+        const unblock = interceptStorageWrite(async (key, value, write) => {
+          if (key === 'account-session.v1.nodeseek') throw new Error('storage unavailable');
+          return write(key, value);
+        });
+        try {
+          await fireEvent.changeText(view.getByLabelText('邮箱地址'), 'address@example.org');
+          await fireEvent.changeText(view.getByLabelText('邮箱验证码'), '123456');
+          await fireEvent.press(view.getByRole('button', { name: '验证并登录' }));
+          expect(mountCount(submitWebView)).toBe(0);
+          await view.findByText('登录会话保存失败，请关闭后重试');
+        } finally {
+          unblock();
+        }
+        await fireEvent.press(view.getByTestId('unified-login-close'));
+        await openFixtureLogin(runtime, 'nodeseek');
+        await fireEvent.press(await view.findByTestId('login-method-email'));
+      }
+      let restoreStorage: (() => void) | undefined;
       const submitEmail = async (email: string) => {
         await fireEvent.changeText(view.getByLabelText('邮箱地址'), email);
         await fireEvent.changeText(view.getByLabelText('邮箱验证码'), '123456');
         await fireEvent.press(view.getByRole('button', { name: '验证并登录' }));
         await waitForCleanSubmit(view);
+        if (probe === 'storage-failure') {
+          expect((await loadSnapshot('nodeseek'))?.handoffPending).toBe('choice');
+          restoreStorage = interceptStorageWrite(async (key, value, write) => {
+            if (key === 'account-session.v1.nodeseek') throw new Error('storage unavailable after submission');
+            return write(key, value);
+          });
+        }
         await sendSubmitResult('nodeseek', extractStage2AttemptId(), { outcome: 'credential-submit', writeSent: true });
       };
       await submitEmail('address@example.org');
@@ -3273,6 +3383,7 @@ describe('UnifiedLoginModal routing, NodeSeek emailSignIn & deep-link intercepti
       expect(canReadPrivate(runtime, 'nodeseek', 'nodeseek:7')).toBe(false);
       expect(notify).not.toHaveBeenCalledWith(expect.stringMatching(/已登录|已切换|已确认/));
       const confirm = await view.findByRole('button', { name: '确认使用 @alice' });
+      const dismiss = capturePress(view.getByTestId('unified-login-close'));
       const previous = runtime().hosts.element.props.customLogin!;
       fetcher.mockClear();
       if (probe !== 'same') fetcher.mockImplementation(async () => siteAccountResponse('nodeseek', '8', 'bob'));
@@ -3285,7 +3396,28 @@ describe('UnifiedLoginModal routing, NodeSeek emailSignIn & deep-link intercepti
         expect(fetcher).toHaveBeenCalledTimes(1);
         expect(canReadPrivate(runtime, 'nodeseek', 'nodeseek:8')).toBe(false);
         expect(notify).not.toHaveBeenCalledWith(expect.stringMatching(/已登录|已切换|已确认/));
-        await fireEvent.press(view.getByRole('button', { name: '重新登录' }));
+        if (probe !== 'close') await fireEvent.press(view.getByRole('button', { name: '重新登录' }));
+        if (probe === 'close' || probe === 'restart-close' || probe === 'storage-failure') {
+          if (probe === 'close') await fireEvent.press(view.getByTestId('unified-login-close'));
+          else await act(async () => dismiss());
+          restoreStorage?.();
+          expect(view.queryByTestId('unified-login-header')).toBeNull();
+          expect(canReadPrivate(runtime, 'nodeseek', 'nodeseek:8')).toBe(false);
+          await expect(runtime().write.ensureWritableSession('nodeseek')).rejects.toMatchObject({
+            reason: 'identity_pending'
+          });
+          expect((await loadSnapshot('nodeseek'))?.handoffPending).toBe('choice');
+          await view.unmount();
+          appQueryClient.clear();
+          const restored = await renderUnifiedRuntime('nodeseek', fetcher);
+          expect(canReadPrivate(restored.runtime, 'nodeseek', 'nodeseek:8')).toBe(false);
+          await openNodeSeekFromCenter(restored.runtime);
+          await fireEvent.press(await restored.view.findByTestId('login-method-site-webview'));
+          await fireEvent.press(restored.view.getByText('检测登录'));
+          await fireEvent.press(await restored.view.findByText('确认使用 @bob'));
+          expect(canReadPrivate(restored.runtime, 'nodeseek', 'nodeseek:8')).toBe(true);
+          return;
+        }
         if (probe === 'new-account')
           fetcher.mockImplementation(async () => siteAccountResponse('nodeseek', '9', 'carol'));
         await submitEmail('retry@example.org');
@@ -3329,8 +3461,10 @@ describe('UnifiedLoginModal routing, NodeSeek emailSignIn & deep-link intercepti
     await openFixtureLogin(runtime, 'nodeseek');
     await waitFor(() => expect(view.getByTestId('inline-turnstile-webview')).toBeTruthy());
 
-    const attemptId = await submitInlineTurnstile('nodeseek', view, 'ns_alice', 'ns-secret', 'tok-email');
     expect(markHandoff.mock.calls).toEqual([['nodeseek']]);
+    const attemptId = await submitInlineTurnstile('nodeseek', view, 'ns_alice', 'ns-secret', 'tok-email');
+    expect((await loadSnapshot('nodeseek'))?.handoffPending).toBe('choice');
+    const writes = markHandoff.mock.calls.length;
     await sendSubmitResult('nodeseek', attemptId, {
       outcome: 'require-email',
       writeSent: true,
@@ -3344,7 +3478,7 @@ describe('UnifiedLoginModal routing, NodeSeek emailSignIn & deep-link intercepti
     expect(view.getByRole('button', { name: '发送验证码' })).toBeDisabled();
     expect(mockMountedWebViews.has(submitWebView)).toBe(false);
     expect(runtime().hosts.surfaces.nodeseek).toBe(true);
-    expect(markHandoff.mock.calls).toEqual([['nodeseek']]);
+    expect(markHandoff).toHaveBeenCalledTimes(writes);
     expect(fetcher).not.toHaveBeenCalled();
   });
 

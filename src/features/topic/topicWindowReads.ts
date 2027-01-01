@@ -46,7 +46,11 @@ export type TopicReadRun = {
   pending?: Set<QueryKey>;
 };
 
-type Receipt = { page?: ReplyPage; feedback?: { message: string; anchor?: RefreshAnchor } };
+type Receipt = {
+  page?: ReplyPage;
+  createdTarget?: ReplyLocationTarget;
+  feedback?: { message: string; anchor?: RefreshAnchor };
+};
 
 function retainIndexedReplies(page: ReplyPage, live?: ReplyWindow) {
   if (!page.partialReplyIds) return page;
@@ -200,8 +204,7 @@ export function topicWindowReads(
     const result = readResult();
     const page = result.pages[0];
     if (!publish.afterWrite(refreshed, page, command, position, current)) return;
-    if (result.createdTarget) input.onReplyLocationResolved({ kind: 'reply', target: result.createdTarget });
-    return { page };
+    return { page, createdTarget: result.createdTarget };
   }
 
   async function repair(work: TopicDetail, previous: ReplyWindow) {

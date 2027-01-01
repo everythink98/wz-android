@@ -1,23 +1,29 @@
 # 阅坛全项目架构清理与验收记录
 
-**当前进度**　2027-01-01。本轮从 `4aaea0c2` 继续，前一轮起点为 `1b30a1e6`。前 14 个阶段保存在 `31b85652`，随后两批改动保存在 `16468772`。以下结果只对应各自的构建和环境。缺陷及现场证据以[未决清单](code-cleanup-map.md)为准。
+**当前进度**　2027-01-01。本轮从 `dc507597` 继续，上一轮起点为 `4aaea0c2`。前 14 个阶段保存在 `31b85652`，随后两批改动保存在 `16468772`。以下结果只对应各自的构建和环境。缺陷及现场证据以[未决清单](code-cleanup-map.md)为准。
 
 ## 2027-01-01　定位、账号和依赖
 
 | 需求变化 | 应修改的入口 | 已经删除的重复职责与保留条件 |
 | --- | --- | --- |
+| 新增同帖跳转入口 | [阅读页](../src/features/topic/useTopicLocationRequest.ts)的 `requestLocation` | 菜单、引用和同帖链接传目标即可。路由只交付首次目标，删除同帖参数往返和两套编号同步。发帖回执等待新窗口，自动定位不唤醒阅读。排序首窗就绪与原生视口确认各判一次。 |
 | 按指定作者筛选回复 | [定位与筛选命令](../src/features/topic/useTopicLocationRequest.ts)、选择界面和回复匹配规则 | 显式跳楼清筛选，隐式续读只在目标可展示时接纳所在窗口，缺失楼层先取实际继任楼。改筛选当场取消未完成的操作。[列表](../src/features/topic/components/TopicContentList.tsx)拥有阅读会话，只在用户主动跳转时通知会话，布局校正不能改变筛选或产生阅读记录。 |
-| 授权返回时只允许发起页继续验证 | [面板协调器](../src/domain/session/authSurfaceCoordinator.ts)、[登录状态机](../src/domain/session/customLoginMachine.ts)和[积分业务条件](../src/features/account/useLinuxDoCreditAuthController.ts) | 同一轮关闭跟随面板票据，网页操作跟随具体文档，重新登录的判断还要区分最初账号、最近核对的账号和本人刚同意的对象。仅账号宿主设置受管网页会话，其他组件通过钩子读取。 |
-| 从新入口打开已知 UID 的资料页 | [用户查询](../src/forum/userActivity.ts)和[资料读取](../src/sources/linuxdo/account.ts) | 用户查询自行构造身份键，通用查询层不再依赖资料身份。个人页和账号概览共用失效决定。发生冲突时一并取消同身份的刷新和两栏动态，保留原请求的错误与验证入口。 |
-| 调整首页已读、未读与收藏 | [卡片状态](../src/forum/useTopicListItemStates.ts)和[首页筛选](../src/features/feed/useFeedController.ts) | 卡片和筛选使用同一份阅读状态。收藏只观察收藏，已读与未读不受新回复角标干扰。刷新期间保留原可见行，按提交后列表中的帖子身份恢复，筛掉的锚点不再滚动。 |
-| 调整表情读取或失败重试 | [目录](../src/forum/emojiCatalog.ts)和[订阅](../src/platform/query/emojiCatalog.ts) | 目录只保存成功值。标题与详情共用的订阅请求单独保存尝试结果，更新失败不能使另一调用已提交的目录失效。停用站点一并撤回。 |
+| 授权返回时只允许发起页继续验证 | [面板协调器](../src/domain/session/authSurfaceCoordinator.ts)、[登录状态机](../src/domain/session/customLoginMachine.ts)和[积分业务条件](../src/features/account/useLinuxDoCreditAuthController.ts) | 登录事件区分新操作的编号与回执所属编号，进入状态机时统一核对。关闭随面板，网页观察随挂载文档，账号选择随持久化交接。可能要求本人选择的操作先记待确认，保存失败不提交。 |
+| 从新入口打开已知 UID 的资料页 | [用户查询](../src/forum/userActivity.ts)和[资料读取](../src/sources/linuxdo/account.ts) | 用户查询自行构造身份键，通用查询层不再依赖资料身份。个人页和账号概览共用失效决定。冲突时撤下旧资料和两栏动态。恢复只核对访问、会话和资料身份，计数沿用当前资料。 |
+| 调整首页已读、未读与收藏 | [卡片状态](../src/forum/useTopicListItemStates.ts)和[首页筛选](../src/features/feed/useFeedController.ts) | 卡片和筛选使用同一份阅读状态。收藏只观察收藏，已读与未读不受新回复角标干扰。独立补查立即生效。刷新接纳后才发布该批阅读依据，按提交前的可见帖子恢复，筛掉的锚点不再滚动。 |
+| 调整表情读取或失败重试 | [目录](../src/forum/emojiCatalog.ts)和[订阅](../src/platform/query/emojiCatalog.ts) | 目录只保留首份成功值。标题单次读取与详情、私信的前台重试分别取消。两类需求并存时可能各发一次，迟到失败不覆盖成功。停用站点一并撤回。 |
+| 扩展回复入口 | [线路绑定](../src/sources/readSession.ts)、[表单关闭](../src/ui/sheets/useComposerDismissal.ts)和[对话框](../src/ui/controls/appDialog.ts) | 私信从首次联网到实际派发使用同一线路。消息页与完整主题共用受众核对和回执处理。关闭只结算一次，离页时主题保存快照，私信收起。 |
+| 调整聊天批次 | [按消息规划](../src/domain/notifications/chatDelivery.ts)和[进度提交](../src/platform/notifications/notificationStore.ts) | 扫描顺序与待核保存顺序独立。核实话题只更新相应消息，展示和提交复用计划。其他任务改了基线、聊天进度或去重窗口才重算。 |
+| 增加关注来源 | [关注身份](../src/domain/reader/readerData.ts) | 本机写入、合并和 v2 导出沿用同一身份键。名称折叠只服务列表。导入不再将所有存活行改写为用户名键。 |
 | 改一条视频缓存规则 | [应用媒体源](../modules/forum-platform/android/src/main/java/com/wz/reader/media/ForumVideoSources.kt)的 `ResponseCacheSink` | 播放器不再维护另一张网络客户端表。取流按原网络代次查现有客户端，过期后不得借新线路联网。HLS 清单和密钥、DASH 清单直接走上游。沿用原缓存实例、变体键和容量。应用模块直接声明播放器已有的三个 Media3 编译依赖，播放器不依赖应用。 |
 
 **维护成本对照**　用真实应用运行时和组件模拟三次历史写入，新增两条、重复访问一条。默认筛选首页的更新从 2 次降至 0 次，消息与设置订阅者保持 0 次。账号宿主仍提交 3 次，已打开的 NodeSeek 验证网页从更新 3 次降至 0 次，没有重新挂载。这里只测组件更新，不能据此推断设备帧率。
 
 **关注列表**　初始化只保留折叠行的键和已证明的编号关联。每页在同一读事务内核对本连接写入与其他连接的提交，版本不符就重算。写事务回滚不能发布新索引。[本机数据测试](../src/platform/storage/readerDataStore.test.ts)覆盖重排、导入、回滚和旧行操作。主机 SQLite 在 1,500 条关注、每页 50 条时，有一个或全部是数字键的样本，完整翻页从返回 46,529 行降至 1,559 行。纯名称对照从 1,529 行变为 1,559 行，增加的是每页一个版本值。这些是返回行数，不表示底层扫描次数。本轮再核对浏览后翻页。提交时只抵扣同一连接上已知的无关直接写入，外部提交、回滚和未知写入仍触发重算。1,500 条关注的受控样本再读一页从 1,552 行降至 52 行以内，含一行版本值。
 
-**补丁维护**　22 个包仍有现用约束。按补丁自身的加减行计，三项改动合计从 3,653 行减至 1,928 行。全部补丁从 187 个文件、8,698 行变为 173 个文件、6,973 行。对照见下，其他包在[原有表格](#按阶段核对专项和补丁)逐项列出撤除条件。
+**依赖与构建**　[图标导入](../babel.config.js)按锁定的 lucide-react-native 1.39.0 解析原生入口的导出语法。映射为空时停止构建。升级时用[真实图标集合](../tests/tooling/startup-inline-requires.test.ts)复核 Metro 依赖及别名。若 Metro 能原生裁剪未使用图标，比较产物后撤掉定制转换。
+
+**补丁维护**　`dc507597` 时有 22 个包。按补丁自身的加减行计，三项改动合计从 3,653 行减至 1,928 行。全部补丁从 187 个文件、8,698 行变为 173 个文件、6,973 行。本轮列表补丁另加一个包、两个运行入口和 18 行加减。现为 23 个包、175 个文件、6,991 行。对照见下，其他包在[原有表格](#按阶段核对专项和补丁)逐项列出撤除条件。
 
 - FlashList 2.3.3 只维护 `dist` 的可读 JS 和声明，Bottom Tabs 7.18.18 只维护 `lib/module`。重新安装后核对 19 个入口的合并模块图、类型检查、Jest 和原生链接。新旧涉及的 187 个路径与主工作区逐字节相同。修改滚动周期字段只改一份运行实现和对应类型，漏发 `newCycle` 可由[回调测试](../tests/ui/shared/flash-list-scroll-correction.test.tsx)检出。若包入口或工具链改变，先重查消费者。当前 TypeScript 无法稳定重建上游原始发布文件。
 - 单撤列表过期样本过滤，或模拟 RN 缺失校正代次，受控偏移均从 1,240 退至 1,200。前插、回收、可见性和行高各有独立失败反例。底栏六次切换在原包触发 24 次零时长动画，候选为 0。设备帧与手势仍需单独验证。
@@ -31,7 +37,7 @@
 | 滑动预览，松手后保存图片 | [翻页](../src/ui/media/usePreviewPager.ts)根据页码分配三个槽位。手指能提前移动窗口，保存仍用已选页，阅读计时要等[原图显示](../src/ui/media/previewLoad.ts)。修改重试规则时在请求结束处检查超时、换图和迟到回调。离线包的 `image-preview` 场景能核对槽位复用和回滑后的画面。 |
 | 调整评论查找和主楼末尾的操作 | [查找框](../src/features/topic/components/TopicReplySearch.tsx)负责焦点和键盘测量，失效的结果不能滚动列表。[主楼末尾](../src/features/topic/components/TopicPostlude.tsx)用实际渲染内容决定是否占一行。增删操作时一起验空主楼、楼层跳转和原文选择。 |
 | 调整投票表单或插图回填 | [NodeSeek 投票面板](../src/ui/composer/NodeSeekPollPanel.tsx)负责初值和输入，保存时交给编辑器写入文档。[上传](../src/ui/composer/editorRuntimeUploads.ts)根据[当前编辑区](../src/ui/composer/editorRuntimePanes.ts)的占位判断是否忙碌。换文档后拒收旧结果，选区被修改时保留用户新输入。离线包的 `edit-upload` 场景覆盖富文本、源码与撤销。 |
-| 调整代码样例与图表识别 | [编辑器](../src/ui/composer/markdownComposerEditors.ts)只从 Markdown 已识别的代码块中选取闭合图表。论坛扩展识别跳过行内代码。复验应改动其他段落并保存重开，核对未修改内容的结构。 |
+| 调整代码样例与图表识别 | [编辑器](../src/ui/composer/markdownComposerEditors.ts)只从 Markdown 已识别的代码块中选取闭合图表。论坛扩展识别跳过行内代码。链接内允许代码标记，仍和加粗等互斥。[标签识别](../src/ui/composer/editorImageExtension.ts)复用既有图链解析，地址和标题交给 Marked。复验须包括旧稿、手输、工具栏切换、撤销和改别段后重开。 |
 
 ## 账号和读取的维护入口
 
@@ -392,7 +398,7 @@
 | 4　站点解析 | — | `node-html-parser` | 以两种模块入口核对深层查询、清洗、动态增删节点和读取预算。 |
 | 5　列表定位 | — | `@shopify/flash-list` | 中段前插后追加，送达迟到回调并改变图片行高。核对锚点、偏移、翻页和回收。 |
 | 6　正文与媒体 | `forum-selection-proof`、`inline-layout-proof`、`image-runtime-proof`、`media-pressure-proof`、`topic-share-capture-proof` | `@mathjax/src`、`react-native-render-html`、`@react-native-community/slider`、`expo-image`、`expo-video`、`expo-sharing` | 依次核对公式缺省环境与字体、按需导入、拖动取消、图片重绑与账号隔离、全屏回拖与释放、分享中断时的单次回执。 |
-| 7　编辑与上传 | `composer-proof`、`upload-transport-proof` | `expo-document-picker` | 未知长度、超限或取消后再次选择。附件、字体及备份导入均要限量且清除本次临时文件。 |
+| 7　编辑与上传 | `composer-proof`、`upload-transport-proof` | `@tiptap/extension-list`、`expo-document-picker` | 升级后先撤列表补丁，用多位编号、不同缩进、嵌套列表和剧透核对多轮源码与富文本往返。[上游实现](https://github.com/ueberdosis/tiptap/blob/v3.31.0/packages/extension-list/src/ordered-list/utils.ts)按编号加一个空格推算正文列，按实际正文起点计算可避免重复缩进。首行围栏和内部带序号的代码交给已有块解析器，保留列表项首段。上传另测未知长度、超限或取消后再次选择。附件、字体及备份导入均要限量且清除本次临时文件。 |
 | 10　旧资料迁移 | `reader-storage-proof` | `@react-native-async-storage/async-storage` | 用隔离库迁移含多字节字符的超大旧值，内容一致且不接触用户库。 |
 | 12　导航与界面 | — | `@react-navigation/bottom-tabs`、`react-native-screens`、`expo-blur`、`@react-native-masked-view/masked-view` | 反复切页、返回和中断转场，检查首帧、位置及模糊暂停。另验输入焦点、大字号和占位组件类型。 |
 | 13　网络与更新 | `certificate-trust-proof`、`webview-gateway-proof`、`diagnostics-proof`、`app-update-proof` | `expo-file-system` | 更新和图片保存分别核对范围错位、截断、任务取消和进度归属。保留 200、206、416 的不同处理。 |

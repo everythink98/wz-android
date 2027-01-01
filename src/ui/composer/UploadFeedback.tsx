@@ -49,46 +49,26 @@ export function UploadFeedback({
   );
 }
 
-function confirmUploadChoice<T>(
-  title: string,
-  message: string,
-  choices: { text: string; value: T }[],
-  signal?: AbortSignal
-) {
-  const { promise, resolve } = Promise.withResolvers<T | undefined>();
-  const cancel = () => resolve(undefined);
-  AppDialog.show(
-    title,
-    message,
-    [
-      { text: '取消', style: 'cancel', onPress: cancel },
-      ...choices.map(({ text, value }) => ({ text, onPress: () => resolve(value) }))
-    ],
-    { signal }
-  );
-  return promise;
-}
-
 export function confirmUploadRetry(allowBackup = false, signal?: AbortSignal) {
-  return confirmUploadChoice<'auto' | 'backup'>(
+  return AppDialog.choose<'auto' | 'backup'>(
     '核对上次上传结果',
     '上次上传可能已经创建远端文件。请先核对结果，再决定是否发起一次新上传。',
     [
       { text: '已核对，重新上传', value: 'auto' },
       ...(allowBackup ? [{ text: '改用备用图床', value: 'backup' as const }] : [])
     ],
-    signal
+    { signal }
   );
 }
 
 export async function confirmVideoCompatibility(name: string, signal?: AbortSignal) {
   if (/\.mp4$/i.test(name)) return !signal?.aborted;
   return Boolean(
-    await confirmUploadChoice(
+    await AppDialog.choose(
       '确认视频格式',
       '非 MP4 视频可能无法在妖火播放。是否继续上传？',
       [{ text: '继续上传', value: true }],
-      signal
+      { signal }
     )
   );
 }

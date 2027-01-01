@@ -1,4 +1,4 @@
-import { inactiveReadingDependencies } from '../../helpers/reading';
+import { createTestFeedGateway, defaultControllerSources } from './feedGatewayFixture';
 import { createLoggedInSession, createTestSiteSessionViewModel } from '../../helpers/accountSessions';
 import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
 import { cleanup } from '@testing-library/react-native';
@@ -16,7 +16,7 @@ import { projectContentSourcePreferences } from '@/domain/reader/contentSourcePr
 import { FeedScreen } from '@/features/feed/FeedScreen';
 import { FeedRoute, FeedRouteRuntimeProvider, type FeedRouteRuntimeValue } from '@/features/feed/FeedRoute';
 import type { RequestReadVerification } from '@/forum/readRecovery';
-import { createReadGateway, type ReadGateway } from '@/sources/readGateway';
+import type { ReadGateway } from '@/sources/readGateway';
 import { createDiscourseReadingRuntime } from '@/sources/discourseReadingRuntime';
 import { useTopicListItemStates } from '@/forum/useTopicListItemStates';
 import { RequestCanceledError } from '@/platform/network/request';
@@ -253,43 +253,6 @@ function paginatedFeed(onLoadMore: FeedProps['onLoadMore'], changes: Partial<Fee
   return renderFeed(false, [topic], { feedHasMore: true, onLoadMore, ...changes });
 }
 
-const defaultControllerSources: Source[] = ['linuxdo'];
-
-function createTestFeedGateway(
-  fetcher: Parameters<typeof createReadGateway>[0]['fetcher'],
-  options: {
-    enabledSources?: Source[];
-    authenticated?: boolean;
-    identityTrust?: 'confirmed' | 'unknown' | 'none';
-    userAgent?: string;
-    includeLinuxDoUserAgent?: boolean;
-    reading?: ReadGateway['reading'];
-  } = {}
-) {
-  const enabledSources = options.enabledSources ?? defaultControllerSources;
-  const authenticated = options.authenticated ?? false;
-  const userAgent = options.userAgent ?? 'saved';
-  return createReadGateway({
-    ...inactiveReadingDependencies(),
-    ...(options.reading && { reading: options.reading }),
-    beforeRequest: async () => undefined,
-    fetcher,
-    anonymousFetcher: fetcher,
-    getVisibleContentSources: () => enabledSources,
-    ...(options.includeLinuxDoUserAgent === false ? {} : { linuxDoUserAgent: () => userAgent }),
-    nodeSeekUserAgent: () => userAgent,
-    readSessionRuntimeSnapshot: (source) => ({
-      source,
-      sourceEnabled: enabledSources.includes(source),
-      authenticated,
-      sessionTransitionPending: false,
-      identityKey: authenticated ? `${source}:7` : `${source}:anonymous`,
-      identityTrust: options.identityTrust ?? (authenticated ? 'confirmed' : 'unknown'),
-      sessionEpoch: 0
-    })
-  });
-}
-
 function authenticatedFeedGateway(fetcher: Parameters<typeof createTestFeedGateway>[0]) {
   return createTestFeedGateway(fetcher, { authenticated: true, userAgent: 'test', includeLinuxDoUserAgent: false });
 }
@@ -515,10 +478,12 @@ describe('feed initial content readiness', () => {
     { select: 'before', visited: [5] },
     { select: 'before', visited: [10] },
     { select: 'during', visited: [1, 2] },
-    { select: 'during', visited: [5] }
+    { select: 'during', visited: [5] },
+    { select: 'before', visited: [1, 2, 5], backfill: 5 },
+    { select: 'during', visited: [1, 2, 3], removed: 5 }
   ])(
     'restores by identity when unread is selected $select a refresh marking $visited read (FEED-02, FEED-04)',
-    async ({ select, visited }) => {
+    async ({ select, visited, backfill, removed }) => {
       appQueryClient.clear();
       mockRefreshLocation.mockClear();
       const reading = createDiscourseReadingRuntime({
@@ -528,7 +493,7 @@ describe('feed initial content readiness', () => {
         onVerificationRequired: () => undefined
       });
       const first = Array.from({ length: 10 }, (_, index) => index + 1);
-      const page = (ids: number[], read: number[] = []) =>
+      const page = (ids: number[], read: number[] = [], missing?: number) =>
         jsonResponse({
           topic_list: {
             topics: ids.map((id, index) => ({
@@ -537,14 +502,20 @@ describe('feed initial content readiness', () => {
               created_at: new Date(Date.UTC(2026, 9, 10, 12, 0, 0) - index * 60_000).toISOString(),
               posts_count: 2,
               highest_post_number: 2,
-              last_read_post_number: read.includes(id) ? 1 : null
+              last_read_post_number: id === missing ? undefined : read.includes(id) ? 1 : null
             }))
           }
         });
       const pending = Promise.withResolvers<Response>();
-      const read = jest.fn(() => pending.promise).mockResolvedValueOnce(page(first));
+      const batch = Promise.withResolvers<Response>();
+      const read = jest.fn(() => pending.promise).mockResolvedValueOnce(page(first, [], backfill));
       const gateway = createTestFeedGateway(
-        async (url) => (new URL(url).pathname === '/filter.json' ? page([]) : read()),
+        async (url) => {
+          const request = new URL(url);
+          if (request.pathname === '/filter.json') return page([]);
+          if (request.searchParams.has('topic_ids[]')) return batch.promise;
+          return read();
+        },
         { authenticated: true, reading }
       );
       const view = await renderControllerFeed({ gateway });
@@ -552,23 +523,39 @@ describe('feed initial content readiness', () => {
         await view.findByText('主题第5条');
         if (select === 'before') await fireEvent.press(view.getByText('未读'));
         const list = () => view.getByLabelText('列表，支持下拉刷新');
+        const rows = () => (list().props.rows as Topic[]).map((item) => item.id);
         let refresh: Promise<void> | undefined;
         await act(async () => {
           refresh = list().props.refreshControl.props.onRefresh();
         });
         await waitFor(() => expect(read).toHaveBeenCalledTimes(2));
         if (select === 'during') await fireEvent.press(view.getByText('未读'));
+        if (backfill) {
+          // A delayed batch belongs to the old page. Its result is visible before the refresh lands.
+          await act(() => batch.resolve(page([backfill], [backfill])));
+          await waitFor(() => expect(rows()).toEqual(first.filter((id) => id !== backfill).map(String)));
+          await fireEvent.press(view.getByText('已读'));
+          expect(rows()).toEqual([String(backfill)]);
+          await fireEvent.press(view.getByText('未读'));
+        }
         await fireEvent.scroll(list(), scrollEvent(447));
         await act(async () => {
-          pending.resolve(page([99, ...first], visited));
+          pending.resolve(page([99, ...first.filter((id) => id !== removed)], visited));
           await refresh;
         });
-        const rows = () => (list().props.rows as Topic[]).map((item) => item.id);
+        if (removed) {
+          expect(rows()).toEqual(first.map(String));
+          expect(mockRefreshLocation).not.toHaveBeenCalled();
+          return;
+        }
+        const anchor = backfill ? 6 : 5;
         await waitFor(() => expect(rows()).toEqual([99, ...first].filter((id) => !visited.includes(id)).map(String)));
         expect(mockRefreshLocation.mock.calls.map(([index, top]) => [rows()[index], top])).toEqual(
-          visited.includes(5) ? [] : [['5', -15]]
+          visited.includes(anchor) ? [] : [[String(anchor), -15]]
         );
       } finally {
+        batch.resolve(page([]));
+        pending.resolve(page(first));
         await view.unmount();
         reading.dispose();
       }
@@ -968,7 +955,12 @@ describe('feed initial content readiness', () => {
         expect(fetcher.mock.calls.length).toBeGreaterThan(initialRequests);
         expect(view.queryByText(message)).toBeNull();
         failing = true;
-        await act(async () => view.getByLabelText('列表，支持下拉刷新').props.refreshControl.props.onRefresh());
+        const list = view.getByLabelText('列表，支持下拉刷新');
+        await act(async () => {
+          const refresh = list.props.refreshControl.props.onRefresh();
+          list.props.onScroll(scrollEvent(447));
+          await refresh;
+        });
         await waitFor(() =>
           expect(
             view.getByTestId(`feed-outcome-${failure === 'verification' ? 'auth' : 'partial'}-all-default`)

@@ -183,19 +183,16 @@ export function useTopicAttachmentUploadController({
       if (!pending) return !picker;
       if (pending.phase === 'reviewing') return false;
       if (!signal || !ownsFocus()) return false;
-      const choice = await new Promise<'wait' | 'cancel' | 'stay'>((resolve) =>
-        AppDialog.show(
-          '上传尚未结束',
-          '可以等待上传完成，或取消剩余上传后继续。已完成的上传和本地文件都会保留。',
-          [
-            { text: '留在此页', style: 'cancel', onPress: () => resolve('stay') },
-            { text: '取消剩余上传', style: 'destructive', onPress: () => resolve('cancel') },
-            { text: '等待上传完成', onPress: () => resolve('wait') }
-          ],
-          { signal }
-        )
+      const choice = await AppDialog.choose(
+        '上传尚未结束',
+        '可以等待上传完成，或取消剩余上传后继续。已完成的上传和本地文件都会保留。',
+        [
+          { text: '取消剩余上传', style: 'destructive', value: 'cancel' },
+          { text: '等待上传完成', value: 'wait' }
+        ],
+        { signal, cancelLabel: '留在此页' }
       );
-      if (choice === 'stay' || !ownsFocus()) return false;
+      if (!choice || !ownsFocus()) return false;
       if (choice === 'cancel' && work.current.upload === pending) pending.abort.abort();
       await pending.promise;
       return ownsFocus();

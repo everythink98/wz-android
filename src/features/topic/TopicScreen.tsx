@@ -376,7 +376,7 @@ export const TopicScreen = memo(function TopicScreen({
           onClose={closeReplyJump}
           onJump={(floor) => {
             closeReplyJump();
-            void read.requestReplyLocation({ floor });
+            void read.requestLocation({ kind: 'reply', target: { floor } });
           }}
         />
       ) : null}

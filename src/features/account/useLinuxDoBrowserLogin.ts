@@ -3,6 +3,7 @@ import { Keyboard } from 'react-native';
 import * as WebBrowser from 'expo-web-browser';
 import {
   awaitsBrowserOtpCallback,
+  accountAwaitingChoice,
   createCustomLoginState,
   isCustomLoginAttemptCurrent,
   type CustomLoginState,
@@ -119,7 +120,7 @@ function createBrowserLogin(
       (!end.next ||
         end.next.phase === 'confirmation_pending' ||
         end.next.phase === 'session_init' ||
-        end.next.lastOutcome?.kind === 'ambiguous-baseline-account');
+        accountAwaitingChoice(end.next));
     for (const grant of grants.values()) {
       if (!grant.owner || (sessionId !== undefined && grant.owner.sessionId !== sessionId)) continue;
       if (pending) grant.owner.redemption = undefined;
@@ -262,7 +263,7 @@ function createBrowserLogin(
     const next = dispatch(
       current.phase === 'browser_otp_wait'
         ? { type: 'browser-otp-reopen', sessionId, attemptId: current.attemptId, nextAttemptId: started.attemptId }
-        : { type: 'start-browser-otp', sessionId, attemptId: started.attemptId, proxyEnabled: false }
+        : { type: 'start-browser-otp', sessionId, nextAttemptId: started.attemptId, proxyEnabled: false }
     );
     if (!awaitsBrowserOtpCallback(next) || next.attemptId !== started.attemptId) {
       await cancelLinuxDoBrowserOtpAuth(started.attemptId);
@@ -292,15 +293,14 @@ function createBrowserLogin(
     void launch(current).catch(() => optionsRef.current.notify('无法清理浏览器授权，请重新打开登录页。'));
   }
 
-  function onStartBrowserOtp() {
-    const current = login.current;
+  function onStartBrowserOtp(current?: CustomLoginState) {
     if (!current || current.phase !== 'custom_form' || current.site !== 'linuxdo') return;
     const liveProxy = optionsRef.current.readCurrentNetworkProxyStatus();
     if (optionsRef.current.proxyEnabled || liveProxy.mode === 'proxy') {
       dispatch({
         type: 'start-browser-otp',
         sessionId: current.sessionId,
-        attemptId: nextAttemptId(),
+        nextAttemptId: nextAttemptId(),
         proxyEnabled: true
       });
       return;
@@ -309,26 +309,23 @@ function createBrowserLogin(
     runBrowserOtpLaunch(current);
   }
 
-  function onReopenBrowserOtp() {
-    const current = login.current;
-    if (awaitsBrowserOtpCallback(current)) runBrowserOtpLaunch(current);
+  function onReopenBrowserOtp(current?: CustomLoginState) {
+    if (current && awaitsBrowserOtpCallback(current)) runBrowserOtpLaunch(current);
   }
 
-  function leaveWait(target: 'form' | 'github') {
-    const current = login.current;
+  function leaveWait(target: 'form' | 'github', current?: CustomLoginState) {
     if (current?.phase !== 'browser_otp_wait') return;
     const { sessionId } = current;
     if (target === 'github') Keyboard.dismiss();
     dispatch(
       target === 'github'
-        ? { type: 'browser-otp-switch-github', sessionId, attemptId: nextAttemptId() }
+        ? { type: 'browser-otp-switch-github', sessionId, nextAttemptId: nextAttemptId() }
         : { type: 'browser-otp-cancel-wait', sessionId, notice: null }
     );
     cancelWaiting(current);
   }
 
-  function onContinueBrowserOtp() {
-    const current = login.current;
+  function onContinueBrowserOtp(current?: CustomLoginState) {
     if (current?.phase !== 'session_init' || !current.resumeOtp || current.challengeVisible) return;
     const code = redemption(current);
     const { sessionId, attemptId } = current;
@@ -382,14 +379,11 @@ function createBrowserLogin(
     redemptionRequest,
     redemptionResult,
     flushDeferredRevokes,
-    controls: {
-      handleDiscourseAuthRedirect,
-      onStartBrowserOtp,
-      onReopenBrowserOtp,
-      onCancelBrowserOtpWait: () => leaveWait('form'),
-      onSwitchBrowserOtpToGitHub: () => leaveWait('github'),
-      onContinueBrowserOtp
-    }
+    handleDiscourseAuthRedirect,
+    onStartBrowserOtp,
+    onReopenBrowserOtp,
+    leaveWait,
+    onContinueBrowserOtp
   };
 }
 

@@ -8,10 +8,8 @@ import {
 import {
   canObserveChat,
   planChatReads,
-  decideChatDelivery,
   prepareChatDelivery,
   type ChatDeliveryReader,
-  type ChatWork,
   type ChatChannelHistory,
   type ChatNotificationWindow,
   type ChatThreadConfirmation,
@@ -43,6 +41,7 @@ import {
   advanceNotificationDelivery,
   notificationDeliveryAllowed,
   readNotificationDeliveryScope,
+  type rememberChatDeliveryWork,
   type NotificationState,
   type recordNotificationDelivery,
   type NotificationDeliveryScope,
@@ -124,11 +123,7 @@ export interface NotificationWorkerDependencies<Access extends NotificationWorke
   };
   chat?: {
     reader: ChatDeliveryReader<Access>;
-    remember(
-      scope: NotificationDeliveryScope,
-      work: readonly ChatWork[],
-      assertCurrent: () => Promise<unknown>
-    ): Promise<unknown>;
+    remember: typeof rememberChatDeliveryWork;
   };
   store: {
     load(): Promise<NotificationState>;
@@ -362,12 +357,10 @@ async function collectChat<A extends NotificationWorkerAccess>(
     )
       partial('unconfirmed');
   } else if (!incomplete) partial('timeout');
-  await assertCurrent();
   const observed = prepareChatDelivery({ window, notifications, directory, channels, tails, confirmations });
-  const { toConfirm, work, overflow } = decideChatDelivery(previous.chat, observed, new Set(previous.deliveredIds));
-  if (work.length) await chat.remember(scope, work, assertCurrent);
-  if (notifications.some((item) => item.chatNotification && !item.chatMessageId)) partial('invalid_response');
-  else if (overflow) partial('unconfirmed');
+  const plan = await chat.remember(scope, observed, assertCurrent);
+  if (!plan) throw new Retired();
+  const { toConfirm, progress } = plan;
   if (toConfirm.length)
     await chatWindow(deadline, 5000, async (signal) => {
       for (const target of toConfirm.slice(0, scanLimit)) {
@@ -377,7 +370,10 @@ async function collectChat<A extends NotificationWorkerAccess>(
       }
     });
   if (!incomplete && confirmations.size < toConfirm.length) partial('timeout');
-  return { ...observed, incomplete };
+  const decision = plan.finish();
+  if (notifications.some((item) => item.chatNotification && !item.chatMessageId)) partial('invalid_response');
+  else if (decision.overflow) partial('unconfirmed');
+  return { ...observed, incomplete, prepared: { progress, decision } };
 }
 
 type LedgerChange = { staged?: string; receipt?: { rollback(): Promise<unknown> } };

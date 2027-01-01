@@ -35,7 +35,6 @@ it.each(['command', 'topic', 'session'] as const)(
           topicKey: props.topicKey,
           listLoaded: true,
           sessionKey: props.sessionKey,
-          orderReady: true,
           readingEntry: {
             ownsPosition: () => true,
             command: props.command,
@@ -87,7 +86,6 @@ it('does not restore a saved fragment over a readable successor after its reply 
       active: true,
       topicKey: 'linuxdo:42',
       listLoaded: true,
-      orderReady: true,
       readingEntry: {
         ownsPosition: () => true,
         command,
@@ -148,7 +146,6 @@ it.each(['entry', 'order'] as const)(
           active: true,
           topicKey: 'linuxdo:42',
           listLoaded: true,
-          orderReady: true,
           readingEntry: {
             ownsPosition: () => true,
             command,

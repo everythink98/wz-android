@@ -1,6 +1,7 @@
 import type { Source, SessionSource } from '@/domain/forum/sourceCatalog';
 import { createRouteRuntime } from '@/ui/navigation/createRouteRuntime';
 import type { Fetcher } from '@/platform/network/request';
+import type { NetworkReads } from '@/platform/network/networkProxySession';
 import type { ForumSessionEpochs } from '@/platform/query/sessionEpochs';
 import type { TopicReadGateway } from '@/sources/readGateway';
 import type { ReaderView, ReaderCommand } from '@/domain/reader/readerRecordState';
@@ -40,6 +41,7 @@ export type TopicRouteRuntimeValue = {
   contentWidth: number;
   ensureNetworkProxyReady: () => Promise<void>;
   fetcher: Fetcher;
+  getReadRouteSignal: NetworkReads['signal'];
   networkProxyWebViewBlockMessage: string;
   nodeSeekMediaUserAgent: string;
   notify: (message: string) => void;

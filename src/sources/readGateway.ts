@@ -84,6 +84,7 @@ type ManagedSemanticTopicSearchOptions = Omit<
 type FeedContext = ReadResultContext & {
   plan: ForumReadPlan | AggregateForumReadPlan;
   pageReads: FeedPageReads;
+  acceptAggregate?: (page: FeedResponse) => boolean;
 };
 
 export function createReadGateway<Dependencies extends ReadGatewayDependencies>(dependencies: Dependencies) {
@@ -155,7 +156,8 @@ export function createReadGateway<Dependencies extends ReadGatewayDependencies>(
           );
         }
       });
-      if (!isCurrent()) throw new RequestCanceledError();
+      // The page and its reading evidence are accepted together.
+      if (!isCurrent() || page.acceptAggregate?.(result) === false) throw new RequestCanceledError();
       return complete(result, readingRequest, scope, options.signal);
     } catch (error) {
       const stale = !currentSites();

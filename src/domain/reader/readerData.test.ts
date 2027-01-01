@@ -340,9 +340,9 @@ describe('Android reader data helpers', () => {
     };
     const backup = readReaderBackupContent(incoming);
     const merged = mergeReaderData(readStoredReaderSnapshot(local), backup);
-    expect(merged.followedUsers).toEqual({
+    expect(sanitizeReaderData(merged).followedUsers).toEqual({
       'linuxdo:alice': follow('alice', 'alice', later),
-      'linuxdo:current': follow('91', 'current', later)
+      'linuxdo:91': follow('91', 'current', later)
     });
     expect(mergeReaderData(readStoredReaderSnapshot(merged), backup)).toEqual(merged);
     const restored = mergeReaderData(
@@ -362,9 +362,9 @@ describe('Android reader data helpers', () => {
     const refollow = createEmptyReaderData();
     refollow.followedUsers['linuxdo:88'] = follow('88', 'new-name', later);
     const updated = mergeReaderData(readStoredReaderSnapshot(result), readReaderBackupContent(refollow));
-    expect(mergeReaderData(readStoredReaderSnapshot(updated), replay).followedUsers).toEqual({
-      ...result.followedUsers,
-      'linuxdo:new-name': follow('88', 'new-name', later)
+    expect(sanitizeReaderData(mergeReaderData(readStoredReaderSnapshot(updated), replay)).followedUsers).toEqual({
+      ...sanitizeReaderData(result).followedUsers,
+      'linuxdo:88': follow('88', 'new-name', later)
     });
   });
 

@@ -114,7 +114,7 @@ describe('topic reply location', () => {
       expect(hook.result.current.controller.topicDetail).toEqual(detail);
       expect(hook.result.current.controller.readingEntry.location).toBeUndefined();
       expect(hook.result.current.session.state.replyOrder).toBe('oldest');
-      await actAndWait(() => hook.result.current.controller.requestReplyLocation({ floor: 32 }));
+      await actAndWait(() => hook.result.current.controller.requestLocation({ kind: 'reply', target: { floor: 32 } }));
       await waitForReplies(hook, page.items);
       expect(hook.result.current.controller.readingEntry.targetReplyKey).toBe('comment:132');
       expect(getReplies).toHaveBeenCalledTimes(1);
@@ -151,7 +151,7 @@ describe('topic reply location', () => {
     await waitForReplies(hook, opening.items);
     if (stage === 'pending') await finishPrevious();
     await actAndWait(() => expect(menu()).resolves.toMatchObject({ pages: [{ replyWatermark: 33 }] }));
-    await actAndWait(() => hook.result.current.controller.requestReplyLocation({ floor: 32 }));
+    await actAndWait(() => hook.result.current.controller.requestLocation({ kind: 'reply', target: { floor: 32 } }));
     await waitForReplies(hook, tail.items);
     expect(hook.result.current.controller.readingEntry.targetReplyKey).toBe('comment:132');
     expect(getReplies).toHaveBeenCalledTimes(3);
@@ -214,7 +214,7 @@ describe('topic reply location', () => {
     expect(hook.result.current.controller.topicReplies).toEqual(detail.replies);
     expect(hook.result.current.session.state.replyOrder).toBe('oldest');
     expect(getReplies).not.toHaveBeenCalled();
-    await actAndWait(() => hook.result.current.controller.requestReplyLocation({ floor: 32 }));
+    await actAndWait(() => hook.result.current.controller.requestLocation({ kind: 'reply', target: { floor: 32 } }));
     await waitForReplies(hook, nodeSeekMenuTail().items);
     expect(getReplies.mock.calls.map(([request]) => request.position)).toEqual([
       { kind: 'target', target: { floor: 32 } }
@@ -243,7 +243,7 @@ describe('topic reply location', () => {
     await actResolveAndWait(first, () => pending, nodeSeekMenuTail());
     await expect(pending).resolves.toBeInstanceOf(Error);
     expect(hook.result.current.controller.replyFloorMenuQuery?.queryKey).not.toEqual(query.queryKey);
-    await actAndWait(() => hook.result.current.controller.requestReplyLocation({ floor: 32 }));
+    await actAndWait(() => hook.result.current.controller.requestLocation({ kind: 'reply', target: { floor: 32 } }));
     await waitForReplies(hook, nodeSeekMenuTail().items);
     expect(
       getReplies.mock.calls.map(([request, context]) => [request.position.kind, context?.plan?.cacheScope])
@@ -263,7 +263,7 @@ describe('topic reply location', () => {
     const hook = await renderTopicController({ readGateway: replyPageGateway(detail, getReplies) });
     await waitForReplies(hook, detail.replies);
     await actAndWait(() => appQueryClient.query(hook.result.current.controller.replyFloorMenuQuery!));
-    await actAndWait(() => hook.result.current.controller.requestReplyLocation({ floor: 31 }));
+    await actAndWait(() => hook.result.current.controller.requestLocation({ kind: 'reply', target: { floor: 31 } }));
     await waitForReplies(hook, page.items);
     expect(getReplies.mock.calls[1][0].position).toEqual({ kind: 'target', target: { floor: 31 } });
     expect(hook.result.current.controller.readingEntry.targetReplyKey).toBe('comment:131');
@@ -295,7 +295,7 @@ describe('topic reply location', () => {
     const query = hook.result.current.controller.replyFloorMenuQuery!;
     await actAndWait(() => expect(appQueryClient.query(query)).rejects.toThrow('原站未确认末楼'));
     expect(hook.result.current.controller.topicReplies).toEqual(detail.replies);
-    await actAndWait(() => hook.result.current.controller.requestReplyLocation({ floor: 32 }));
+    await actAndWait(() => hook.result.current.controller.requestLocation({ kind: 'reply', target: { floor: 32 } }));
     await waitForReplies(hook, page.items);
     expect(getReplies.mock.calls.map(([request]) => request.position.kind)).toEqual(['cursor', 'target']);
   });
@@ -333,7 +333,7 @@ describe('topic reply location', () => {
     });
 
     await waitForTopicDetail(hook, detail);
-    await actAndWait(() => hook.result.current.controller.requestReplyLocation({ floor: 155 }));
+    await actAndWait(() => hook.result.current.controller.requestLocation({ kind: 'reply', target: { floor: 155 } }));
     await waitForReplies(hook, [target]);
 
     expect(hook.result.current.controller.replyPreviousCursor).toEqual({ kind: 'cursor', page: 15, offset: 140 });
@@ -410,7 +410,7 @@ describe('topic reply location', () => {
         await waitForReplies(hook, [firstReply]);
         const originalReplies = hook.result.current.controller.topicReplies;
         ({ pending: request } = await actStart(() =>
-          hook.result.current.controller.requestReplyLocation({ floor: 50 })
+          hook.result.current.controller.requestLocation({ kind: 'reply', target: { floor: 50 } })
         ));
         await waitFor(() =>
           expect(getReplies.mock.calls.some(([value]) => replyRequestTarget(value)?.floor === 50)).toBe(true)
@@ -446,7 +446,7 @@ describe('topic reply location', () => {
       readGateway: replyPageGateway({ ...firstDetail, ...topic }, getReplies)
     });
     await waitForReplies(hook, [firstReply]);
-    await actAndWait(() => hook.result.current.controller.requestReplyLocation({ floor: 90 }));
+    await actAndWait(() => hook.result.current.controller.requestLocation({ kind: 'reply', target: { floor: 90 } }));
     await waitForState(() => expect(verify).toHaveBeenCalledTimes(1));
     const [, , recovery] = verify.mock.calls[0];
     await act(async () => {
@@ -470,15 +470,17 @@ describe('topic reply location', () => {
     });
     try {
       await waitForReplies(hook, detail.replies);
-      const retired = hook.result.current.controller.requestReplyLocation;
+      const retired = hook.result.current.controller.requestLocation;
       focused = false;
       await hook.rerender(undefined);
       focused = true;
       await hook.rerender(undefined);
-      await actAndWait(() => expect(retired({ floor: 101 })).resolves.toBe('stale'));
+      await actAndWait(() => expect(retired({ kind: 'reply', target: { floor: 101 } })).resolves.toBe('stale'));
       expect(getReplies).not.toHaveBeenCalled();
       await actAndWait(() =>
-        expect(hook.result.current.controller.requestReplyLocation({ floor: 101 })).resolves.toBe('window-ready')
+        expect(hook.result.current.controller.requestLocation({ kind: 'reply', target: { floor: 101 } })).resolves.toBe(
+          'window-ready'
+        )
       );
       expect(getReplies).toHaveBeenCalledTimes(1);
     } finally {
@@ -493,12 +495,14 @@ describe('topic reply location', () => {
     const result = lastReplyPage([replyAt(50)], 5);
     try {
       await waitForReplies(hook, [firstReply]);
-      const { pending } = await actStart(() => hook.result.current.controller.requestReplyLocation({ floor: 50 }));
+      const { pending } = await actStart(() =>
+        hook.result.current.controller.requestLocation({ kind: 'reply', target: { floor: 50 } })
+      );
       await waitForState(() => expect(hook.result.current.controller.loadingMoreReplies).toBe(true));
       await actAndWait(() =>
-        expect(hook.result.current.controller.requestReplyLocation({ floor: firstReply.floor })).resolves.toBe(
-          'window-ready'
-        )
+        expect(
+          hook.result.current.controller.requestLocation({ kind: 'reply', target: { floor: firstReply.floor } })
+        ).resolves.toBe('window-ready')
       );
       expect(hook.result.current.controller.loadingMoreReplies).toBe(false);
       await actResolveAndWait(page, () => pending, result);
@@ -534,7 +538,7 @@ describe('topic reply location', () => {
     try {
       await waitForReplies(hook, [firstReply]);
       ({ pending: locationRequest } = await actStart(() =>
-        hook.result.current.controller.requestReplyLocation({ floor: 50 })
+        hook.result.current.controller.requestLocation({ kind: 'reply', target: { floor: 50 } })
       ));
       await waitForState(() => expect(getReplies).toHaveBeenCalledTimes(1));
       ({ pending: refreshRequest } = await actStart(() => hook.result.current.controller.refreshWholeTopic()));
@@ -566,7 +570,9 @@ describe('topic reply location', () => {
     const { pending: refreshRequest } = await actStart(() => hook.result.current.controller.refreshWholeTopic());
     await waitForState(() => expect(getTopic).toHaveBeenCalledTimes(2));
     await actAndWait(() =>
-      expect(hook.result.current.controller.requestReplyLocation({ floor: 50 })).resolves.toBe('window-ready')
+      expect(hook.result.current.controller.requestLocation({ kind: 'reply', target: { floor: 50 } })).resolves.toBe(
+        'window-ready'
+      )
     );
     await waitForReplies(hook, [target]);
     const pendingEntry = hook.result.current.controller.readingEntry;
@@ -612,8 +618,7 @@ describe('topic reply location', () => {
           ? pendingTail.promise
           : tenReplyPage([newest], { current: 2, next: 1, totalCount: 20 })
     );
-    const onReplyLocationResolved = jest.fn();
-    const hook = await renderTopicController({ onReplyLocationResolved, readGateway: { getReplies, getTopic }, topic });
+    const hook = await renderTopicController({ readGateway: { getReplies, getTopic }, topic });
     await waitForTopicDetail(hook, detail);
     const oldestKey = forumQueryKeys.replies(hook.result.current.controller.topicQueryKey, 'oldest', 'authenticated:0');
     appQueryClient.setQueryData(oldestKey, {
@@ -655,7 +660,7 @@ describe('topic reply location', () => {
 
     expect(await refresh).toBe('stale');
     expect(hook.result.current.controller.topicReplies).toEqual([oldest]);
-    expect(onReplyLocationResolved).not.toHaveBeenCalled();
+    expect(hook.result.current.controller.readingEntry.location).toBeUndefined();
   });
 
   it('keeps a new reply receipt separate from a pending retry of the previous reply (WRITE-01)', async () => {
@@ -665,10 +670,8 @@ describe('topic reply location', () => {
     const getReplies = jest
       .fn<TestGetReplies>(async (request) => (replyRequestTarget(request)?.floor === 31 ? older.promise : newest))
       .mockRejectedValueOnce(new Error('offline'));
-    const onReplyLocationResolved = jest.fn();
     const hook = await renderTopicController({
-      readGateway: replyPageGateway(pagedFirstDetail(30, 10), getReplies),
-      onReplyLocationResolved
+      readGateway: replyPageGateway(pagedFirstDetail(30, 10), getReplies)
     });
     const readBack = (floor: number) =>
       hook.result.current.controller.refreshTopicReplies({
@@ -685,10 +688,7 @@ describe('topic reply location', () => {
       const outcomes = Promise.all([retry.pending, fresh.pending]);
       await actResolveAndWait(older, () => outcomes, previous);
       expect(await outcomes).toEqual(['stale', 'completed']);
-      expect(onReplyLocationResolved).toHaveBeenCalledTimes(1);
-      expect(onReplyLocationResolved).toHaveBeenCalledWith(
-        expect.objectContaining({ target: expect.objectContaining({ floor: 32 }) })
-      );
+      expect(hook.result.current.controller.readingEntry.location).toMatchObject({ target: { floor: 32 } });
       await waitForReplies(hook, newest.items);
     } finally {
       older.resolve(previous);
@@ -736,7 +736,9 @@ describe('topic reply location', () => {
         readGateway: replyPageGateway(detail, getReplies)
       });
       await waitForTopicDetail(hook, detail);
-      const { pending } = await actStart(() => hook.result.current.controller.requestReplyLocation({ commentId: 31 }));
+      const { pending } = await actStart(() =>
+        hook.result.current.controller.requestLocation({ kind: 'reply', target: { commentId: 31 } })
+      );
       await waitForState(() => expect(hook.result.current.controller.continueReplySearch).toBeInstanceOf(Function));
       const targets = () =>
         getReplies.mock.calls.filter(([args]) => args.position.kind === 'target').map(([args]) => args.position);
@@ -744,7 +746,7 @@ describe('topic reply location', () => {
       const proceed = hook.result.current.controller.continueReplySearch!;
       if (action === 'replace') {
         const { pending: replacement } = await actStart(() =>
-          hook.result.current.controller.requestReplyLocation({ commentId: 32 })
+          hook.result.current.controller.requestLocation({ kind: 'reply', target: { commentId: 32 } })
         );
         await waitFor(() => {
           expect(hook.result.current.controller.continueReplySearch).toBeInstanceOf(Function);
@@ -807,7 +809,9 @@ describe('topic reply location', () => {
 
     await waitForTopicDetail(hook, detail);
     await actAndWait(() =>
-      expect(hook.result.current.controller.requestReplyLocation({ floor: 90 })).resolves.toBe('failed')
+      expect(hook.result.current.controller.requestLocation({ kind: 'reply', target: { floor: 90 } })).resolves.toBe(
+        'failed'
+      )
     );
 
     expect(getReplies).toHaveBeenCalledWith(
@@ -836,7 +840,10 @@ describe('topic reply location', () => {
       await waitForReplies(hook, [firstReply]);
       await actAndWait(() =>
         expect(
-          hook.result.current.controller.requestReplyLocation({ floor: 101, expectedAuthorUsername: 'alice' })
+          hook.result.current.controller.requestLocation({
+            kind: 'reply',
+            target: { floor: 101, expectedAuthorUsername: 'alice' }
+          })
         ).resolves.toBe('failed')
       );
       expect(hook.result.current.controller.topicReplies).toEqual([firstReply]);
@@ -865,12 +872,19 @@ describe('topic reply location', () => {
     });
 
     await waitForReplies(hook, [reply]);
-    await expect(hook.result.current.controller.requestReplyLocation({ floor: 12 })).resolves.toBe('window-ready');
     await expect(
-      hook.result.current.controller.requestReplyLocation({ floor: 12, expectedAuthorUsername: 'BOB' })
+      hook.result.current.controller.requestLocation({ kind: 'reply', target: { floor: 12 } })
+    ).resolves.toBe('window-ready');
+    await expect(
+      hook.result.current.controller.requestLocation({
+        kind: 'reply',
+        target: { floor: 12, expectedAuthorUsername: 'BOB' }
+      })
     ).resolves.toBe('window-ready');
     expect(getReplies).not.toHaveBeenCalled();
-    await expect(hook.result.current.controller.requestReplyLocation({ floor: 99 })).resolves.toBe('failed');
+    await expect(
+      hook.result.current.controller.requestLocation({ kind: 'reply', target: { floor: 99 } })
+    ).resolves.toBe('failed');
     expect(getReplies).toHaveBeenCalledTimes(1);
     expect(getReplies).toHaveBeenCalledWith(
       expect.objectContaining({ position: { kind: 'target', target: { floor: 99 } } }),
@@ -897,12 +911,11 @@ describe('topic reply location', () => {
     expect(hook.result.current.controller.readingEntry.location).toBeUndefined();
   });
 
-  it('consumes a dragged-away route target before ordinary pagination arrives, scoped to the current request id', async () => {
+  it('consumes a dragged-away route target until the reader explicitly jumps there again', async () => {
     const { topic, detail, target, page } = paginatedV2exTopic();
     const pendingTarget = Promise.withResolvers<RepliesResponse>();
     const location: TopicLocationTarget = { kind: 'reply', target: { floor: target.floor } };
     let focused = true;
-    let requestId = 1;
     const getReplies = jest.fn<TestGetReplies>(async ({ position }) =>
       position.kind === 'target' ? pendingTarget.promise : page
     );
@@ -910,7 +923,6 @@ describe('topic reply location', () => {
       topic,
       location,
       getActive: () => focused,
-      getLocationRequestId: () => requestId,
       readGateway: { getTopic: async () => detail, getReplies }
     });
     await waitForState(() => expect(getReplies).toHaveBeenCalledTimes(1));
@@ -931,8 +943,7 @@ describe('topic reply location', () => {
     await act(async () => {});
     expect(getReplies.mock.calls.filter(([request]) => request.position.kind === 'target')).toHaveLength(1);
 
-    requestId++;
-    await hook.rerender(undefined);
+    await actAndWait(() => hook.result.current.controller.requestLocation(location));
     expect(hook.result.current.controller.readingEntry.location).toEqual(location);
   });
 
@@ -969,25 +980,24 @@ describe('topic reply location', () => {
 
     await waitForReplies(hook, [firstReply]);
     await actAndWait(() =>
-      expect(hook.result.current.controller.requestReplyLocation({ floor: 99 })).resolves.toBe('failed')
+      expect(hook.result.current.controller.requestLocation({ kind: 'reply', target: { floor: 99 } })).resolves.toBe(
+        'failed'
+      )
     );
     expect(hook.result.current.controller.topicReplies).toEqual([firstReply]);
   });
 
   it('retries an unloaded route target when a new request command arrives', async () => {
-    let requestId = 1;
     const getReplies = jest.fn<TestGetReplies>(async () => {
       throw new Error('来源未确认目标楼层');
     });
     const hook = await renderTopicController({
-      getLocationRequestId: () => requestId,
       readGateway: replyPageGateway(firstDetail, getReplies),
       location: { kind: 'reply', target: { floor: 99 } }
     });
 
     await waitForState(() => expect(getReplies).toHaveBeenCalledTimes(1));
-    requestId = 2;
-    await act(async () => hook.rerender(undefined));
+    await actAndWait(() => hook.result.current.controller.requestLocation({ kind: 'reply', target: { floor: 99 } }));
     await waitForState(() => expect(getReplies).toHaveBeenCalledTimes(2));
     expect(getReplies.mock.calls.map(([request]) => request.position)).toEqual([
       { kind: 'target', target: { floor: 99 } },
@@ -1066,7 +1076,8 @@ describe('topic reply location', () => {
       readGateway: replyPageGateway({ ...firstDetail, ...topic }, getReplies)
     });
     await waitForReplies(hook, [firstReply]);
-    const jump = (floor: number) => hook.result.current.controller.requestReplyLocation({ floor });
+    const jump = (floor: number) =>
+      hook.result.current.controller.requestLocation({ kind: 'reply', target: { floor } });
     await actAndWait(() => jump(90));
     await waitForState(() => expect(verify).toHaveBeenCalledTimes(1));
     const [site, , recovery] = verify.mock.calls[0];
@@ -1133,7 +1144,7 @@ describe('topic reply location', () => {
     try {
       if (origin === 'manual') {
         await waitForReplies(hook, firstDetail.replies);
-        await actAndWait(() => hook.result.current.controller.requestReplyLocation(location.target));
+        await actAndWait(() => hook.result.current.controller.requestLocation(location));
       }
       await waitFor(() => expect(verify).toHaveBeenCalledTimes(1));
       const [site, , recovery] = verify.mock.calls[0];

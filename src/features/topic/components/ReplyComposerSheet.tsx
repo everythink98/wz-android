@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type Ref } from 'react';
+import { useCallback, useEffect, useMemo, useRef, type Ref } from 'react';
 import * as Clipboard from 'expo-clipboard';
 import { Pressable, ScrollView, Text, ToastAndroid, View } from 'react-native';
 import { CheckSquare, Square, X } from 'lucide-react-native';
@@ -13,10 +13,9 @@ import { UNKNOWN_UPLOAD_MESSAGE } from '@/platform/network/uploadOutcome';
 import { ComposerBottomSheet } from '@/ui/sheets/ComposerBottomSheet';
 import type { ComposerDismissal } from '@/ui/sheets/composerDismissal';
 import { useComposerDismissal } from '@/ui/sheets/useComposerDismissal';
-import { StructuredReplyComposer, type StructuredReplyComposerHandle } from '@/ui/composer/StructuredReplyComposer';
+import { StructuredReplyComposer } from '@/ui/composer/StructuredReplyComposer';
 import type {
   ComposerIntent,
-  ComposerPresentation,
   ComposerSnapshot,
   ComposerSubmissionSettlement,
   PendingNodeSeekPoll
@@ -98,22 +97,19 @@ export function ReplyComposerSheet({
   onUploadReplyVideo?: () => unknown;
 }) {
   const structured = source === 'linuxdo' || source === 'nodeseek' || source === 'yaohuo';
-  const structuredRef = useRef<StructuredReplyComposerHandle>(null);
-  const { close, backDuringClose, closing, error, closeWithConfirmedDraft, onPendingBodyChange } = useComposerDismissal(
-    {
-      owner: dismissal,
-      document: intent,
-      editor: structuredRef,
-      visible,
-      routeActive,
-      closeRequestRef,
-      onCloseStart: onCancelUpload,
-      onClose: () => onReplyComposerOpenChange(false),
-      onBackAfterClose
-    }
-  );
+  const { sheet, editor, error } = useComposerDismissal({
+    owner: dismissal,
+    document: intent,
+    visible,
+    routeActive,
+    closeRequestRef,
+    onCloseStart: onCancelUpload,
+    onClose: () => onReplyComposerOpenChange(false),
+    onBackAfterClose
+  });
   const lastVisibleWasEditRef = useRef(intent.kind === 'edit');
-  const [presentation, setPresentation] = useState<ComposerPresentation>('sheet');
+  const { dismissing: closing } = sheet;
+  const structuredRef = editor.ref;
   const hasFiles = intent.kind === 'new' && replyFiles.length > 0;
   const notifyChecked = !hasFiles && Boolean(replyNotifyAuthor);
   const NotifyIcon = notifyChecked ? CheckSquare : Square;
@@ -162,23 +158,16 @@ export function ReplyComposerSheet({
   useEffect(() => {
     if (routeActive || !visible || closing) return;
     void structuredRef.current?.requestSnapshot().catch(() => undefined);
-  }, [closing, routeActive, visible]);
-  const handleClose = useCallback(() => close(), [close]);
+  }, [closing, routeActive, structuredRef, visible]);
   return (
     <ComposerBottomSheet
-      active={routeActive}
+      {...sheet}
       backgroundStyle={styles.replyComposerBottomSheetBackground}
       containerStyle={styles.replyComposerBottomSheetContainer}
       contentStyle={styles.replyComposerBottomSheetContent}
       dark={theme.dark}
-      dismissing={closing}
       fixedContent={structured && recoveryContent === null}
-      presentation={presentation}
       releaseAfterClose
-      visible={visible}
-      onBackDuringClose={onBackAfterClose ? backDuringClose : undefined}
-      onOpenChange={handleClose}
-      onPresentationChange={setPresentation}
     >
       {(focusSignal, awaitKeyboardSettled) =>
         recoveryContent !== null ? (
@@ -199,12 +188,12 @@ export function ReplyComposerSheet({
                   .catch(() => ToastAndroid.show('复制失败', ToastAndroid.SHORT))
               }
             />
-            <AppButton label="关闭" onPress={handleClose} />
+            <AppButton label="关闭" onPress={sheet.onOpenChange} />
           </View>
         ) : structuredIntent ? (
           <StructuredReplyComposer
             {...composerServices}
-            ref={structuredRef}
+            {...editor}
             actionBusy={actionBusy}
             mediaBusy={mediaBusy}
             closeLabel={closeLabel}
@@ -287,14 +276,8 @@ export function ReplyComposerSheet({
             nodeSeekMemberId={nodeSeekMemberId}
             yaohuoFace={source === 'yaohuo' ? replyFace : undefined}
             pendingNodeSeekPolls={pendingNodeSeekPolls || []}
-            presentation={presentation}
             submitLabel={submitLabel}
             title={title}
-            visible={visible && routeActive && !closing}
-            onOpenChange={handleClose}
-            onCloseWithConfirmedDraft={closeWithConfirmedDraft}
-            onPresentationChange={setPresentation}
-            onPendingBodyChange={onPendingBodyChange}
             onSnapshot={handleSnapshot}
             onSubmit={onSubmitReply}
             onUploadImage={onUploadReplyImage}

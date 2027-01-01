@@ -2,6 +2,8 @@ import { act, renderHook, waitFor } from '@testing-library/react-native';
 import { actAndWait } from '../../helpers/actAndWait';
 import type { ReadGateway } from '@/sources/readGateway';
 import { useForumCatalogRuntime, type ForumCatalogRuntimeOptions } from '@/app/useForumCatalogRuntime';
+import { discourseEmojiQuery, titleEmojiQuery } from '@/forum/emojiCatalog';
+import { useEmojiCatalog } from '@/platform/query/emojiCatalog';
 import { QueryTestWrapper } from '../QueryTestWrapper';
 import { sourceValues, type Source } from '@/domain/forum/sourceCatalog';
 import { initialForumSessionEpochs } from '@/platform/query/sessionEpochs';
@@ -25,6 +27,40 @@ function renderCatalog(
 }
 
 describe('forum catalog runtime', () => {
+  it.each(['title', 'topic'])(
+    'keeps emoji retries with the visible topic when %s subscribes first (TOPIC-01)',
+    async (first) => {
+      jest.useFakeTimers();
+      const pending = Promise.withResolvers<void>();
+      const title = jest.fn(async () => {
+        await pending.promise;
+        throw new Error('offline');
+      });
+      const topic = jest.fn(async () => {
+        throw new Error('offline');
+      });
+      // A cached topic can mount before its list receives the focus change.
+      const hook = await renderHook(
+        (screen: string) => {
+          useEmojiCatalog(titleEmojiQuery(title, screen !== 'topic'));
+          useEmojiCatalog(discourseEmojiQuery('linuxdo', topic, screen !== 'title'));
+        },
+        { initialProps: first, wrapper: QueryTestWrapper }
+      );
+      try {
+        await hook.rerender('both');
+        await act(async () => pending.resolve());
+        await hook.rerender(first === 'title' ? 'topic' : 'title');
+        await act(async () => jest.advanceTimersByTimeAsync(1000));
+        expect(topic).toHaveBeenCalledTimes(first === 'title' ? 2 : 1);
+        expect(title).toHaveBeenCalledTimes(1);
+      } finally {
+        await hook.unmount();
+        jest.useRealTimers();
+      }
+    }
+  );
+
   it('leaves preparation and source deadlines to the gateway instead of canceling catalogs at five seconds', async () => {
     jest.useFakeTimers();
     let requestSignal: AbortSignal | undefined;

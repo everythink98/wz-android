@@ -70,9 +70,12 @@ export function canDeleteTopicReply(
   );
 }
 
+export function privateReplyTarget(topic: Topic | undefined, edit?: ReplyEditTarget | null) {
+  return edit?.isPrivateMessage ?? topic?.isPrivateMessage;
+}
+
 export function topicReplyTargetKey(topic: Topic, edit: ReplyEditTarget | null) {
-  if (topic.source === 'linuxdo' && (edit?.isPrivateMessage ?? ('isPrivateMessage' in topic && topic.isPrivateMessage)))
-    return linuxDoPrivateConversationTarget(topic.id);
+  if (topic.source === 'linuxdo' && privateReplyTarget(topic, edit)) return linuxDoPrivateConversationTarget(topic.id);
   const key = topicKey(topic);
   return edit ? 'topic-edit-reply:' + key + ':' + edit.commentId : 'topic-reply:' + key;
 }

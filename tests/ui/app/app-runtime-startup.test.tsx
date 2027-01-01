@@ -570,7 +570,9 @@ describe('app runtime startup', () => {
         expect(read).not.toHaveBeenCalled();
         await showScreen('feed');
         expect(read).toHaveBeenCalledWith(expect.objectContaining({ source: 'linuxdo', background: true }));
-        await waitFor(() => expect(appQueryClient.getQueryState(emojiRequestKey('linuxdo'))?.status).toBe('error'));
+        await waitFor(() =>
+          expect(appQueryClient.getQueryState(emojiRequestKey('linuxdo', 'title'))?.status).toBe('error')
+        );
         await showScreen('library');
         await showScreen('feed');
         expect(read).toHaveBeenCalledTimes(1);

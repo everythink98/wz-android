@@ -1,4 +1,5 @@
 import {
+  useCallback,
   useEffect,
   useImperativeHandle,
   useLayoutEffect,
@@ -7,6 +8,7 @@ import {
   useSyncExternalStore,
   type Ref
 } from 'react';
+import type { ComposerPresentation } from '@/domain/forum/structuredComposer';
 import type { StructuredReplyComposerHandle } from '@/ui/composer/StructuredReplyComposer';
 import { useLatestCallback } from '@/ui/hooks/useLatestCallback';
 import { composerIsClosing, createComposerDismissal, type ComposerDismissal } from './composerDismissal';
@@ -16,7 +18,6 @@ export type ComposerCloseRequest = (afterClose?: () => void) => void;
 export function useComposerDismissal({
   owner,
   document,
-  editor,
   visible,
   routeActive,
   closeRequestRef,
@@ -26,7 +27,6 @@ export function useComposerDismissal({
 }: {
   owner?: ComposerDismissal;
   document: string | object;
-  editor: { current: StructuredReplyComposerHandle | null };
   visible: boolean;
   routeActive: boolean;
   closeRequestRef?: Ref<ComposerCloseRequest>;
@@ -34,6 +34,8 @@ export function useComposerDismissal({
   onClose: () => void;
   onBackAfterClose?: () => void;
 }) {
+  const editor = useRef<StructuredReplyComposerHandle>(null);
+  const [presentation, setPresentation] = useState<ComposerPresentation>('sheet');
   const [dismissal] = useState(() => owner ?? createComposerDismissal());
   const phase = useSyncExternalStore(dismissal.subscribe, dismissal.snapshot);
   const previous = useRef({ document, visible });
@@ -79,12 +81,27 @@ export function useComposerDismissal({
   const onPendingBodyChange = useLatestCallback((pending: boolean) => {
     if (pending) dismissal.edited();
   });
+  const closing = composerIsClosing(phase);
+  const shared = {
+    presentation,
+    onPresentationChange: setPresentation,
+    onOpenChange: useCallback(() => close(), [close])
+  };
   return {
-    close,
-    backDuringClose,
-    onPendingBodyChange,
-    closing: composerIsClosing(phase),
-    error: phase.kind === 'failed' ? phase.message : undefined,
-    closeWithConfirmedDraft
+    sheet: {
+      ...shared,
+      visible,
+      active: routeActive,
+      dismissing: closing,
+      onBackDuringClose: onBackAfterClose ? backDuringClose : undefined
+    },
+    editor: {
+      ...shared,
+      ref: editor,
+      visible: visible && routeActive && !closing,
+      onCloseWithConfirmedDraft: closeWithConfirmedDraft,
+      onPendingBodyChange
+    },
+    error: phase.kind === 'failed' ? phase.message : undefined
   };
 }

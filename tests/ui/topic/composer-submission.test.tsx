@@ -1,7 +1,7 @@
 import { readyToolbar } from '../../helpers/composerToolbar';
 import '../nativeHostMocks';
 import { composerHostMessages } from '../composerHostMessages';
-import { AppDialog } from '@/ui/controls/appDialog';
+import { AppDialog, attachDialogHost, type DialogRequest } from '@/ui/controls/appDialog';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { beforeEach, afterEach, describe, expect, it, jest } from '@jest/globals';
 import * as DocumentPicker from 'expo-document-picker';
@@ -771,9 +771,10 @@ describe('composer submission through the production controller and sheet', () =
   it.each(['cancel', 'review', 'dismiss', 'focus', 'scope'] as const)(
     'settles a private-message resend confirmation after %s without dispatching stale actions',
     async (exit) => {
-      const alert = jest.spyOn(AppDialog, 'show').mockImplementation(() => undefined);
       const wasFocused = focusManager.isFocused();
       const { view, transport } = await openMessage('nodeseek', 'unconfirmed');
+      const alert = jest.fn<(dialog: DialogRequest | null) => void>();
+      const detach = attachDialogHost(alert);
       try {
         await submit(view);
         await waitFor(() => expect(view.getByText('Mock unconfirmed')).toBeTruthy());
@@ -783,8 +784,8 @@ describe('composer submission through the production controller and sheet', () =
         await waitFor(() => expect(alert).toHaveBeenCalledTimes(1));
         expect(view.getByLabelText('发送回复').props.accessibilityState.disabled).toBe(true);
         expect(transport.requests).toHaveLength(1);
-        const buttons = alert.mock.calls[0]?.[2];
-        const staleResend = buttons?.find((button) => button.text === '仍要重发')?.onPress;
+        const dialog = alert.mock.calls[0]![0]!;
+        const staleResend = dialog.buttons.find((button) => button.text === '仍要重发')?.onPress;
         expect(staleResend).toBeDefined();
         if (exit === 'scope') {
           await view.rerender(<MessageSubmissionFixture transport={transport} conversationId="10" />);
@@ -797,8 +798,9 @@ describe('composer submission through the production controller and sheet', () =
         } else {
           await act(async () => {
             if (exit === 'focus') focusManager.setFocused(false);
-            else if (exit === 'dismiss') alert.mock.calls[0]?.[3]?.onDismiss?.();
-            else buttons?.find((button) => button.text === (exit === 'cancel' ? '取消' : '核对会话'))?.onPress?.();
+            else if (exit === 'dismiss') dialog.dismiss();
+            else
+              dialog.press(dialog.buttons.find((button) => button.text === (exit === 'cancel' ? '取消' : '核对会话'))!);
           });
           if (exit === 'review') {
             await waitFor(() => expect(sheetOpen(view)).toBe(false));
@@ -806,6 +808,7 @@ describe('composer submission through the production controller and sheet', () =
           }
         }
         await waitFor(() => expect(view.getByLabelText('发送回复').props.accessibilityState.disabled).toBe(false));
+        expect(alert).toHaveBeenLastCalledWith(null);
         await act(async () => {
           if (exit === 'focus') focusManager.setFocused(true);
           staleResend?.();
@@ -815,6 +818,7 @@ describe('composer submission through the production controller and sheet', () =
         expect(sheetOpen(view)).toBe(true);
         if (exit !== 'scope') expect(view.getByText(`${COMPOSER_DRAFT.length} 字符`)).toBeTruthy();
       } finally {
+        detach();
         await act(async () => focusManager.setFocused(wasFocused));
         await view.unmount();
       }

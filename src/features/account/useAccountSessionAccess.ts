@@ -65,7 +65,7 @@ export function useAccountSessionAccess({ scope, verificationAppActiveRef, nodeS
     const record = scope.readAccountSessionSnapshot('linuxdo');
     const current = session('linuxdo', scope.isSourceEnabled('linuxdo'), record);
     // A handoff may withhold access to an unchanged account while its marker is being saved.
-    return record.handoffPending ? { ...current, identityTrust: record.identityTrust } : current;
+    return record.handoffPending === true ? { ...current, identityTrust: record.identityTrust } : current;
   });
   const readForegroundSessionSnapshot = useLatestCallback((site: SessionSite): ForumReadSession => {
     const record = scope.readAccountSessionSnapshot(site);

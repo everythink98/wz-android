@@ -2016,7 +2016,6 @@ describe('topic action query mutations', () => {
     { action: 'vote', change: 'other source account' }
   ] as const)('revalidates the $action confirmation after $change', async ({ action, change }) => {
     const dialogs = await render(<AppDialogHost />);
-    const alert = jest.spyOn(AppDialog, 'show');
     const source = action === 'vote' || action === 'lock' ? 'nodeseek' : 'linuxdo';
     const boostId = 44;
     const reply: Reply = {
@@ -2068,7 +2067,7 @@ describe('topic action query mutations', () => {
         else if (action === 'delete reply') actions.deleteReply(reply);
         else actions.deleteBoost(reply.commentId!, boostId);
       });
-      const confirm = alert.mock.calls[0]?.[2]?.find((button) => button.style === 'destructive')?.onPress;
+      const confirm = dialogs.getByRole('button', { name: /^(?!取消$).+/ }).props.onClick;
       expect(confirm).toBeDefined();
       expect(dialogs.getByTestId('app-dialog')).toBeTruthy();
       expect(ensureWritableSession).not.toHaveBeenCalled();
@@ -2100,7 +2099,7 @@ describe('topic action query mutations', () => {
       const allowed = change === 'other source account';
       if (allowed) expect(dialogs.getByTestId('app-dialog')).toBeTruthy();
       else if (change !== 'stack has moved') expect(dialogs.queryByTestId('app-dialog')).toBeNull();
-      await act(async () => confirm?.());
+      await act(async () => confirm({ target: 1, currentTarget: 1, nativeEvent: {} }));
       expect({
         ticketRequests: ensureWritableSession.mock.calls.length,
         nodeSeekWrites: mockRunNodeSeekAction.mock.calls.length,
@@ -2108,7 +2107,6 @@ describe('topic action query mutations', () => {
       }).toEqual({ ticketRequests: allowed ? 1 : 0, nodeSeekWrites: allowed ? 1 : 0, linuxDoRequests: 0 });
     } finally {
       if (!unmounted) await hook.unmount();
-      alert.mockRestore();
     }
   });
 

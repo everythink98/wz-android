@@ -104,7 +104,6 @@ export function useTopicViewportPosition({
   active,
   topicKey,
   listLoaded,
-  orderReady,
   readingEntry,
   readingLayout,
   items,
@@ -116,7 +115,6 @@ export function useTopicViewportPosition({
   active: boolean;
   topicKey: string;
   listLoaded: boolean;
-  orderReady: boolean;
   readingEntry: ReadingEntry;
   readingLayout: string;
   items: readonly TopicListItem[];
@@ -244,9 +242,8 @@ export function useTopicViewportPosition({
       if (current.phase === 'awaiting-viewport') position.current = { ...current, phase: 'interrupted' };
       return;
     }
-    if (!listLoaded || !command || !readingEntry.ownsPosition()) return;
+    if (!listLoaded || !command || !readingEntry.canResolveTarget || !readingEntry.ownsPosition()) return;
     const ordering = reason === 'reply-order';
-    if (ordering && !orderReady) return;
     const pendingRow = current.phase === 'awaiting-viewport' ? current.request.rowKey : undefined;
     const lostRow = pendingRow && positionRowIndex(items, targetIndex, pendingRow) < 0;
     if (current.phase !== 'idle' && !lostRow) {
@@ -255,7 +252,7 @@ export function useTopicViewportPosition({
     }
     if (targetIndex < 0 && !opening) {
       // A resolved key absent from the rendered projection cannot be measured.
-      if (ordering || targetReplyKey || (lostRow && readingEntry.canResolveTarget)) {
+      if (ordering || targetReplyKey || lostRow) {
         position.current = { phase: 'handled' };
         readingEntry.failed();
       }
@@ -286,7 +283,6 @@ export function useTopicViewportPosition({
     confirm();
   }, [
     active,
-    orderReady,
     command,
     confirm,
     items,

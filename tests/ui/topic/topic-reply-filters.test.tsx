@@ -950,13 +950,17 @@ function TopicScreenHarness({
   } satisfies TopicActionsController;
   const destination = location || (targetReply ? { kind: 'reply' as const, target: targetReply } : undefined);
   const position = useTopicLocationRequest({
-    input: JSON.stringify([selectedTopic.id, effectiveMediaSessionIdentity, targetReplyRequestId, destination]),
+    input: {
+      scope: effectiveMediaSessionIdentity,
+      entry: JSON.stringify([selectedTopic.id, targetReplyRequestId, destination])
+    },
     session,
     active,
     focused: active,
     ownsVisit: () => active,
     detail: preparedTopicDetail,
     replies: preparedTopicReplies,
+    firstWindowReady: !windowState.repliesLoading && !windowState.repliesError,
     choose: () => ({ location: destination }),
     load: async (target) => ((await onLocateReply(target)) === 'completed' ? 'completed' : 'failed')
   });
@@ -1008,7 +1012,7 @@ function TopicScreenHarness({
       onRetryReplies(edge);
       return 'completed';
     },
-    requestReplyLocation: position.requestReplyLocation,
+    requestLocation: position.requestLocation,
     cancelReplyLocation() {
       position.cancel();
       onCancelReplyLocation();
@@ -2224,13 +2228,13 @@ describe('topic screen and reply list', () => {
         replies,
         replyCount: replies.length
       };
-      const requestReplyLocation = jest.fn(async () => 'completed');
+      const locateReply = jest.fn(async () => 'completed');
       const renderer = spyOnReplyItem();
       jest.useFakeTimers();
       try {
         const view = await renderTopic({
           nodeSeekUserId,
-          onLocateReply: requestReplyLocation,
+          onLocateReply: locateReply,
           topicDetail: targetTopic,
           topicReplies: replies
         });
@@ -2239,7 +2243,7 @@ describe('topic screen and reply list', () => {
 
         await fireEvent.press(target);
         await waitFor(() => {
-          expectCalledOnce({ requestReplyLocation, mockScrollToIndex });
+          expectCalledOnce({ locateReply, mockScrollToIndex });
         });
         expect(replyHighlight(view, 3)).toBeTruthy();
         await act(async () => jest.advanceTimersByTimeAsync(1_799));
@@ -2257,7 +2261,7 @@ describe('topic screen and reply list', () => {
         await fireEvent.press(target);
         await waitFor(() => expect(mockScrollToIndex).toHaveBeenCalledTimes(4));
 
-        expect(requestReplyLocation).toHaveBeenCalledTimes(4);
+        expect(locateReply).toHaveBeenCalledTimes(4);
         expectJumpToFloor(3);
         expect(replyHighlight(view, 4)).toBeUndefined();
         await act(async () => jest.advanceTimersByTimeAsync(1_300));
@@ -2313,6 +2317,90 @@ describe('topic screen and reply list', () => {
     }
   );
 
+  function readingGateway(site: 'nodeseek' | 'linuxdo') {
+    const unexpected = async () => {
+      throw new Error('Unexpected reading probe transport');
+    };
+    return createReadGateway({
+      ...inactiveReadingDependencies(),
+      beforeRequest: async () => undefined,
+      fetcher: unexpected,
+      anonymousFetcher: unexpected,
+      nodeSeekUserAgent: () => 'isolated-reading-probe',
+      getVisibleContentSources: () => [site],
+      readSessionRuntimeSnapshot: (source) => confirmedSessionSnapshot(source, `${source}:reading-probe`, 0)
+    });
+  }
+
+  it.each(['', 'match'])(
+    '[TOPIC-03] waits for the opening window on switching back from a jump (query: %s)',
+    async (query) => {
+      const row = (floor: number) =>
+        createTestReply(floor, 'reader', floor === 2 || floor === 86 ? '<p>match</p>' : '<p>other</p>', {
+          commentId: floor + 100
+        });
+      const detail = prepareTopicContent({
+        ...topicAt('linuxdo', '42'),
+        contentHtml: '<p>body</p>',
+        replies: [row(2)],
+        replyHasMore: true,
+        replyNextPage: 1,
+        replyNextOffset: 1,
+        replyCount: 85,
+        replyCompleteness: 'complete'
+      });
+      const opening = Promise.withResolvers<void>();
+      const gateway = readingGateway('linuxdo');
+      const getReplies = jest.fn<typeof gateway.getReplies>(async ({ position, order }) => {
+        const target = position.kind === 'target';
+        const newest = order === 'newest';
+        if (!target && !newest) await opening.promise;
+        return prepareRepliesContent(
+          {
+            items: target ? [row(31), row(40)] : [row(newest ? 86 : 2)],
+            currentPage: target ? 2 : newest ? 3 : 1,
+            previousPage: target ? 1 : null,
+            nextPage: target ? 3 : 2,
+            hasMore: true,
+            completeness: 'complete'
+          },
+          'linuxdo',
+          detail.id
+        );
+      });
+      let observation!: import('./ReadingProbe').ReadingObservation;
+      const view = await render(
+        <ReadingProbe
+          observe={(value) => {
+            observation = value;
+          }}
+          detail={detail}
+          gateway={{ ...gateway, getTopic: async () => detail, getReplies }}
+          list={React.createRef<FlashListRef<TopicListItem>>()}
+        />,
+        { wrapper: QueryTestWrapper }
+      );
+      await view.findByTestId('reply-floor-2');
+      await actAndWait(() => observation.read.requestLocation({ kind: 'reply', target: { floor: 40 } }));
+      await view.findByTestId('reply-floor-40');
+      if (query) {
+        await act(() => observation.session.commands.view.changeCommentQuery(query));
+        await waitFor(() => expect(observation.session.state.debouncedCommentQuery).toBe(query));
+      }
+      await showNewestRepliesFirst(view);
+      await view.findByTestId('reply-floor-86');
+      await waitFor(() => expect(observation.read.readingEntry.command).toBeUndefined());
+      mockScrollToIndex.mockClear();
+      await pressLabels(view, '回复排序，当前倒序', '正序');
+      await waitFor(() => expect(getReplies).toHaveBeenCalledTimes(3));
+      expect(mockScrollToIndex).not.toHaveBeenCalled();
+      await act(() => opening.resolve());
+      await view.findByTestId('reply-floor-2');
+      await waitFor(() => expect(mockScrollToIndex).toHaveBeenCalledTimes(1));
+      expect(mockScrollToIndex).toHaveBeenCalledWith(expect.objectContaining({ index: lastReplyListIndex(2) }));
+    }
+  );
+
   it.each([2, 12])('[TOPIC-03] positions the first reverse NodeSeek row after a %i-reply opening', async (count) => {
     const replies = Array.from({ length: count }, (_, i) =>
       createTestReply(i + 1, 'reader', '<p>reply</p>', { commentId: i + 101 })
@@ -2328,19 +2416,8 @@ describe('topic screen and reply list', () => {
       replyCount: count,
       replyCompleteness: 'complete'
     });
-    const unexpected = async () => {
-      throw new Error('Unexpected reading probe transport');
-    };
     const gateway = {
-      ...createReadGateway({
-        ...inactiveReadingDependencies(),
-        beforeRequest: async () => undefined,
-        fetcher: unexpected,
-        anonymousFetcher: unexpected,
-        nodeSeekUserAgent: () => 'isolated-reading-probe',
-        getVisibleContentSources: () => ['nodeseek'],
-        readSessionRuntimeSnapshot: (source) => confirmedSessionSnapshot(source, 'nodeseek:reading-probe', 0)
-      }),
+      ...readingGateway('nodeseek'),
       getTopic: async () => detail,
       getReplies: async () =>
         prepareRepliesContent(
@@ -2414,18 +2491,7 @@ describe('topic screen and reply list', () => {
       const window = new Promise<void>((resolve) => {
         releaseWindow = resolve;
       });
-      const unexpectedTransport = async () => {
-        throw new Error('Unexpected reading probe transport');
-      };
-      const base = createReadGateway({
-        ...inactiveReadingDependencies(),
-        beforeRequest: async () => undefined,
-        fetcher: unexpectedTransport,
-        anonymousFetcher: unexpectedTransport,
-        nodeSeekUserAgent: () => 'isolated-reading-probe',
-        getVisibleContentSources: () => ['linuxdo'],
-        readSessionRuntimeSnapshot: (source) => confirmedSessionSnapshot(source, `${source}:reading-probe`, 0)
-      });
+      const base = readingGateway('linuxdo');
       const getReplies = jest.fn<typeof base.getReplies>(async () => {
         await window;
         return prepareRepliesContent(
@@ -2589,7 +2655,7 @@ describe('topic screen and reply list', () => {
 
   it.each(['none', 'drag', 'query', 'filter'])('keeps a late reply location subordinate to %s', async (action) => {
     const targetWindow = Promise.withResolvers<string>();
-    const requestReplyLocation = jest.fn(() => targetWindow.promise);
+    const locateReply = jest.fn(() => targetWindow.promise);
     const cancelReplyLocation = jest.fn();
     const replies: Reply[] = [...sourceReplies, { ...sourceReplies[0], floor: 10, replyTarget: { floor: 181 } }];
     const lateTarget: Reply = { ...sourceReplies[0], floor: 181, contentHtml: '<p>late target</p>' };
@@ -2602,7 +2668,7 @@ describe('topic screen and reply list', () => {
       <TopicScreenHarness
         topicDetail={targetTopic}
         topicReplies={items}
-        onLocateReply={requestReplyLocation}
+        onLocateReply={locateReply}
         onCancelReplyLocation={cancelReplyLocation}
       />
     );
@@ -2610,7 +2676,7 @@ describe('topic screen and reply list', () => {
     try {
       const view = await render(tree(replies));
       await fireEvent.press(replyTargetLink(view, 181));
-      expect(requestReplyLocation).toHaveBeenCalledTimes(1);
+      expect(locateReply).toHaveBeenCalledTimes(1);
       expect(mockScrollToIndex).not.toHaveBeenCalled();
       expect(lastFlashListProps.pointerEvents).toBe('auto');
       if (action === 'drag') await act(() => dragReplies(900, 1200));
@@ -2632,7 +2698,7 @@ describe('topic screen and reply list', () => {
         if (action === 'query') await fireEvent.changeText(view.getByLabelText('评论内查找'), '');
         if (action === 'filter') await pressLabels(view, '全部');
         await fireEvent.press(await waitFor(() => replyTargetLink(view, 181)));
-        expect(requestReplyLocation).toHaveBeenCalledTimes(2);
+        expect(locateReply).toHaveBeenCalledTimes(2);
         expect(mockScrollToIndex).toHaveBeenCalledTimes(1);
       }
       expectJumpToFloor(181);
@@ -5075,7 +5141,9 @@ describe('topic screen and reply list', () => {
     });
     clearEmojiCatalog();
     const view = await renderTopic({ getDiscourseEmojiUrls, topicDetail: linuxDoTopic });
-    await waitFor(() => expect(appQueryClient.getQueryState(emojiRequestKey('linuxdo'))?.status).toBe('error'));
+    await waitFor(() =>
+      expect(appQueryClient.getQueryState(emojiRequestKey('linuxdo', 'foreground'))?.status).toBe('error')
+    );
     jest.useFakeTimers();
     try {
       await act(async () => jest.advanceTimersByTimeAsync(60_000));

@@ -159,13 +159,11 @@ export function renderTopicController({
   notify = jest.fn(),
   onRetryIdentityStatus = jest.fn(),
   onOpenTopic = jest.fn(),
-  onReplyLocationResolved = jest.fn(),
   readGateway,
   requestReadVerification = async () => true,
   showYaohuoLogin = jest.fn<(message?: string) => void>(),
   location,
   getLocation = () => location,
-  getLocationRequestId = () => undefined,
   topic = firstTopic,
   getTopicInput = () => topic
 }: {
@@ -183,13 +181,11 @@ export function renderTopicController({
   notify?: (message: string) => void;
   onRetryIdentityStatus?: (source: Source) => Promise<unknown> | unknown;
   onOpenTopic?: (topic: Topic) => void;
-  onReplyLocationResolved?: (location: TopicLocationTarget) => void;
   readGateway: TestReadGateway;
   requestReadVerification?: RequestReadVerification;
   showYaohuoLogin?: (message?: string) => void;
   location?: TopicLocationTarget;
   getLocation?: () => TopicLocationTarget | undefined;
-  getLocationRequestId?: () => number | undefined;
   topic?: Topic;
   getTopicInput?: () => Topic;
 }) {
@@ -225,13 +221,11 @@ export function renderTopicController({
         notify,
         onRetryIdentityStatus,
         onOpenTopic,
-        onReplyLocationResolved,
         readerData,
         requestReadVerification,
         showYaohuoLogin,
         readGateway: gateway,
         location: getLocation(),
-        locationRequestId: getLocationRequestId(),
         topicSession: session
       });
       return { controller, session };

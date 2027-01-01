@@ -180,7 +180,8 @@ describe('chat delivery persistence', () => {
     expect(advanceNotificationDelivery(previous, scope.identityKey, [], { chat }).newIds).toEqual(['chat-message:92']);
     confirmations.set(91, { status: 'confirmed', createdAtMs: time, order: [90, 91] });
     const confirmed = advanceNotificationDelivery(previous, scope.identityKey, [], { chat });
-    expect(confirmed.newIds).toEqual(['chat-message:91', 'chat-message:92']);
+    // The currently observed channel precedes an older, absent thread.
+    expect(confirmed.newIds).toEqual(['chat-message:92', 'chat-message:91']);
     expect(advanceNotificationDelivery(confirmed.state, scope.identityKey, [], { chat }).newIds).toEqual([]);
     const switched = advanceNotificationDelivery(previous, 'linuxdo:bob', ['bob-only'], { chat });
     expect(switched.newIds).toEqual([]);
@@ -196,10 +197,31 @@ describe('chat delivery persistence', () => {
 
     const work: ChatWork = {
       target: { kind: 'thread', channelId: '72', threadId: '7', messageId: 102 },
-      rule: { kind: 'after-baseline', cutoffSecond: Math.floor(time / 1000) }
+      rule: { kind: 'await-thread-tail' }
     };
-    const received = { ...work, preview: 'private body', cookie: 'secret', token: 'secret' };
-    await rememberChatDeliveryWork(scope, [received], async () => undefined);
+    const received = {
+      id: '551',
+      source: 'linuxdo',
+      kind: 'chat',
+      unread: true,
+      createdAt: at,
+      chatChannelId: '72',
+      chatThreadId: '7',
+      chatMessageId: '102',
+      actor: { name: 'secret' },
+      preview: 'private body',
+      cookie: 'secret',
+      token: 'secret'
+    } as const;
+    const scan = prepareChatDelivery({
+      window: ready.window,
+      notifications: [received],
+      directory,
+      channels: new Map(),
+      tails: new Map(),
+      confirmations: new Map()
+    });
+    await rememberChatDeliveryWork(scope, scan, async () => undefined);
     const raw = storage.get(NOTIFICATION_STORAGE_KEY)!;
     expect(JSON.parse(raw).sources.linuxdo.chat.pending).toEqual([work]);
     expect(raw).not.toMatch(/private body|secret/);
@@ -244,7 +266,7 @@ describe('chat delivery persistence', () => {
       deliveredIds: []
     });
     expect((await loadNotificationState()).sources[source].chat).toBeUndefined();
-    await rememberChatDeliveryWork(scope, [work], async () => undefined);
+    await rememberChatDeliveryWork(scope, scan, async () => undefined);
     expect((await loadNotificationState()).sources[source].chat).toBeUndefined();
   });
 

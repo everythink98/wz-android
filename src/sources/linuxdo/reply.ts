@@ -1,12 +1,12 @@
 import { authenticatedReadScope } from '@/domain/forum/readPlan';
-import type { RequestOptions } from '@/platform/network/request';
+import type { Fetcher, RequestOptions } from '@/platform/network/request';
 import { buildDiscourseActionRequest, type DiscourseAction } from '@/sources/discourse/actionRequest';
 import { discourseReplyReceipt } from './replyReceipt';
 import { runLinuxDoAction } from './actionClient';
 import { categoryMapFromData, readLinuxDoCategoryMinPostLength } from './reader';
 import { readLinuxDoReplyTarget } from './topic';
 
-type ReplyAccess = RequestOptions & { identityKey: string; userAgent?: string };
+type ReplyAccess = RequestOptions & { fetcher: Fetcher; identityKey: string; userAgent?: string };
 type Audience =
   | { expectPrivateMessage: true }
   | {

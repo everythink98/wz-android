@@ -163,10 +163,8 @@ describe('topic reply submission', () => {
       if (refreshFailed) throw new Error('offline');
       return lastReplyPage([submitted], 1);
     });
-    const onReplyLocationResolved = jest.fn();
     const reader = await renderTopicController({
       topic,
-      onReplyLocationResolved,
       readGateway: { getReadPlan: queryPlan, getTopic: async () => topic, getReplies }
     });
     await waitForReplies(reader, topic.replies);
@@ -206,10 +204,10 @@ describe('topic reply submission', () => {
               ['oldest', { kind: 'target', target: { floor: 21, commentId: 121, pageHint: 1 } }]
             ]
       );
-      if (refreshFailed) expect(onReplyLocationResolved).not.toHaveBeenCalled();
+      if (refreshFailed) expect(reader.result.current.controller.readingEntry.location).toBeUndefined();
       else {
         await waitForReplies(reader, [submitted]);
-        expect(onReplyLocationResolved).toHaveBeenCalledWith({
+        expect(reader.result.current.controller.readingEntry.location).toEqual({
           kind: 'reply',
           target: { floor: 21, commentId: 121, pageHint: 1 }
         });

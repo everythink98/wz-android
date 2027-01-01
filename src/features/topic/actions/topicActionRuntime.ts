@@ -8,6 +8,7 @@ import type { SessionSite, SiteSessionViewModels } from '@/domain/session/siteSe
 import type { WritableSessionTicket } from '@/domain/session/writableSessionGate';
 import type { DiagnosticTrace } from '@/platform/diagnostics/diagnosticPolicy';
 import type { Fetcher } from '@/platform/network/request';
+import type { NetworkReads } from '@/platform/network/networkProxySession';
 import type { WriteFailureReceipt } from '@/platform/network/writeOutcome';
 import type { LinuxDoVerificationRequest } from '@/forum/readRecovery';
 import type { ForumWrites, PostVoteCheck } from '@/forum/forumWrites';
@@ -67,6 +68,7 @@ export type TopicActionsRuntime = {
   ensureNodeImageApiKey: () => Promise<string | null>;
   ensureWritableSession: (source: SessionSite) => Promise<WritableSessionTicket>;
   fetcher: Fetcher;
+  getReadRouteSignal: NetworkReads['signal'];
   isWritableSessionTicketCurrent: (ticket: WritableSessionTicket) => boolean;
   getNodeSeekUserAgent: () => string;
   notify: (message: string) => void;

@@ -66,6 +66,7 @@ export function useTopicActionsController(runtime: TopicActionsRuntime) {
     ensureWritableSession,
     ensureNodeImageApiKey,
     getNodeSeekUserAgent,
+    getReadRouteSignal,
     fetcher,
     isWritableSessionTicketCurrent,
     notify: showMessage,
@@ -377,10 +378,11 @@ export function useTopicActionsController(runtime: TopicActionsRuntime) {
     }
   }, [decisionForRef]);
 
-  const { runLinuxDoRequest, runNodeSeekRequest, runYaohuoRequest, materializeNodeSeekPolls } = useTopicSiteRequests(
-    { getNodeSeekUserAgent, linuxDoUserAgent, openLogin, notify },
-    { assertWritableTicket, currentWritableTicket, reject401Fetcher, assertReplyNotEnded }
-  );
+  const { runLinuxDoRequest, runNodeSeekRequest, runYaohuoRequest, materializeNodeSeekPolls, linuxDoFetcher } =
+    useTopicSiteRequests(
+      { getNodeSeekUserAgent, getReadRouteSignal, linuxDoUserAgent, openLogin, notify },
+      { assertWritableTicket, currentWritableTicket, reject401Fetcher, assertReplyNotEnded }
+    );
   const cachedMutation: TopicMutationTools = { notify, queryClient, writeTarget, executeMutation };
   const replyEditing: ReplyEditingTools = {
     active,
@@ -424,6 +426,7 @@ export function useTopicActionsController(runtime: TopicActionsRuntime) {
       isRouteFocused,
       ensureNodeImageApiKey,
       fetcher,
+      linuxDoFetcher,
       assertWritableTicket,
       runLinuxDoRequest
     },

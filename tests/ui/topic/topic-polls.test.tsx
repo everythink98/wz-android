@@ -45,7 +45,7 @@ import { testForumUser } from '../../helpers/topicFixtures';
 import { jsonTextResponse } from '../../helpers/jsonResponse';
 import { captureDiagnosticEvents } from '../../helpers/diagnosticEvents';
 import { describe, expect, it, jest } from '@jest/globals';
-import { AppDialog } from '@/ui/controls/appDialog';
+import { AppDialog, attachDialogHost, type DialogRequest } from '@/ui/controls/appDialog';
 import { AppDialogHost } from '@/ui/controls/AppDialogHost';
 import { fireEvent, render } from '../render';
 import { replyProps, VirtualizedReplyRows } from './replyRowFixture';
@@ -174,45 +174,42 @@ function seedPollJournal(current: ComposerSnapshot['pendingNodeSeekPolls'][numbe
   return saveNodeSeekPollJournalEntry('nodeseek:123', { localId, fingerprint, remoteId });
 }
 
-function canceledConfirmation() {
-  const alert = captureAlert();
-  const ensureWritableSession = jest.fn(async () => {
-    throw new Error('Canceled confirmation must not request a writable session');
-  });
-  async function cancelThenSubmit(cancel: { text: string } | { style: string }) {
-    const submit = alert.button({ style: 'destructive' }, 0);
-    expect(submit).toBeDefined();
-    await act(async () => {
-      alert.button(cancel, 0)?.();
-      submit?.();
-    });
-    expectNoCalls({ ensureWritableSession, mockRunNodeSeekAction, mockFetchNodeSeekVoteInfo });
-  }
-  return { ensureWritableSession, cancelThenSubmit };
-}
 describe('topic polls', () => {
   setupTopicActions('nodeseek', 'yaohuo', 'linuxdo');
 
-  it('sends no NodeSeek request when vote confirmation is canceled', async () => {
-    const { ensureWritableSession, cancelThenSubmit } = canceledConfirmation();
-    const { hook, detailKey } = await seedNodeSeekPoll({ ensureWritableSession });
-    expect(hook.result.current.actions.decisionFor({ action: 'vote', poll }).allowed).toBe(true);
-
-    await actAndWait(() => hook.result.current.actions.votePoll(poll, ['1']));
-    await cancelThenSubmit({ text: '取消' });
-    expect(cachedTopic(detailKey)?.polls?.[0]?.voted).not.toBe(true);
-  });
-
-  it('sends no request when the poll owner cancels locking', async () => {
-    const { ensureWritableSession, cancelThenSubmit } = canceledConfirmation();
-    const { hook, detailKey } = await seedNodeSeekPoll({ ...pollOwnerOptions(), ensureWritableSession });
-    expect(hook.result.current.actions.decisionFor({ action: 'manage-poll', poll: ownedNodeSeekPoll }).allowed).toBe(
-      true
-    );
-    await actAndWait(() => hook.result.current.actions.lockNodeSeekPoll(ownedNodeSeekPoll));
-    await cancelThenSubmit({ style: 'cancel' });
-    expect(cachedTopic(detailKey)?.polls?.[0]?.closed).not.toBe(true);
-  });
+  it.each(['vote', 'lock'] as const)(
+    'ignores a late NodeSeek %s after canceling the dialog (WRITE-03)',
+    async (action) => {
+      const ensureWritableSession = jest.fn(async () => {
+        throw new Error('Canceled confirmation must not request a writable session');
+      });
+      const { hook, detailKey } = await seedNodeSeekPoll({
+        ...(action === 'lock' && pollOwnerOptions()),
+        ensureWritableSession
+      });
+      const show = jest.fn<(dialog: DialogRequest | null) => void>();
+      const detach = attachDialogHost(show);
+      try {
+        const { actions } = hook.result.current;
+        await actAndWait(() =>
+          action === 'lock' ? actions.lockNodeSeekPoll(ownedNodeSeekPoll) : actions.votePoll(poll, ['1'])
+        );
+        const dialog = show.mock.lastCall![0]!;
+        const cancel = dialog.buttons.find((button) => button.style === 'cancel' && button.text === '取消')!;
+        const submit = dialog.buttons.find((button) => button.style === 'destructive')!;
+        expect(submit.onPress).toBeDefined();
+        await act(async () => {
+          dialog.press(cancel);
+          dialog.press(submit);
+        });
+        expect(show).toHaveBeenLastCalledWith(null);
+        expectNoCalls({ ensureWritableSession, mockRunNodeSeekAction, mockFetchNodeSeekVoteInfo });
+        expect(cachedTopic(detailKey)?.polls?.[0]?.[action === 'lock' ? 'closed' : 'voted']).not.toBe(true);
+      } finally {
+        detach();
+      }
+    }
+  );
 
   it.each([
     { change: { ownerId: '8' }, reason: 'object-forbidden' },

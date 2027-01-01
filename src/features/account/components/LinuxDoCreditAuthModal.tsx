@@ -231,7 +231,7 @@ function ManualCreditAuthModal({ panel, styles, webViewBlockMessage }: CreditAut
   };
   const refresh = () => {
     const page = currentPage();
-    if (!page) return;
+    if (!page || (page.kind === 'document' && isApprovalPending(page))) return;
     const candidate = page.kind === 'document' ? page.current?.url || page.pending || page.sourceUri : CREDIT_HOME_URL;
     const restart = (snapshot.kind === 'document' && snapshot.recovery?.restart) || isConnectApproval(candidate);
     const reloadUrl = !restart && creditNavigationAllowed({ url: candidate }) ? candidate : CREDIT_HOME_URL;
@@ -274,9 +274,12 @@ function ManualCreditAuthModal({ panel, styles, webViewBlockMessage }: CreditAut
           <LoginWebViewAction
             icon={Check}
             primary
-            disabled={approving}
+            disabled={!mounted || snapshot.kind !== 'document' || approving}
             label="完成并刷新"
-            onPress={() => panel.close('success')}
+            onPress={() => {
+              const doc = currentDocument();
+              if (doc && !isApprovalPending(doc) && !projectCreditPage(doc).recovery) return panel.complete();
+            }}
           />
         )
       }

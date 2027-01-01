@@ -206,12 +206,12 @@ describe('LinuxDoCreditAuthModal WebView navigation and error seam', () => {
     expect(replacement?.mode).toBe('manual');
     await act(async () => {
       failed.retry();
-      await failed.close('success');
+      await failed.complete();
     });
     expect(prepare).toHaveBeenCalledTimes(2);
     expect(finish).toHaveBeenCalledTimes(1);
     expect(hook.result.current.panel.document).toBe(replacement);
-    await act(async () => hook.result.current.panel.close('success'));
+    await act(async () => hook.result.current.panel.complete());
     expect(finish).toHaveBeenLastCalledWith(expect.objectContaining({ generation: 2 }), 'success', expect.anything());
   });
 
@@ -241,6 +241,7 @@ describe('LinuxDoCreditAuthModal WebView navigation and error seam', () => {
     function Harness({ generation }: { generation: number }) {
       const panel: ReturnType<typeof useLinuxDoCreditAuthController>['panel'] = {
         close,
+        complete: close,
         document: { mode: 'manual', userAgent: 'test-agent' },
         error: '',
         generation,

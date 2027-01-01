@@ -149,9 +149,6 @@ export function useTopicController(input: TopicAccess) {
     commit: input.commitReaderData,
     hasCachedFloor: (floor) => !!resolveReplyTarget(topicReplies, { floor, readingResume: true }, 'cache')
   });
-  // Verification can temporarily switch to a public cache in the same visit.
-  // A jump belongs to the route and account, while permits() guards each read.
-  const selection = JSON.stringify([visit.scope, location, input.locationRequestId]);
   const foreground = useScopedVisit(focused && appActive ? visit.scope : null);
   const orderVisit = useScopedVisit(focused ? visit.scope + order : null);
   const owner = hashKey(repliesKey);
@@ -168,13 +165,16 @@ export function useTopicController(input: TopicAccess) {
     if (!focused || owner !== progress.owner) stopPages(progress);
     return () => stopPages(progress);
   }, [progress, owner, focused, stopPages]);
+  const pending = progress?.isCurrent() ? progress.read : undefined;
   const intent = useTopicLocationRequest({
-    input: selection,
+    input: { scope: visit.scope, entry: location && JSON.stringify([input.routeKey, key, location]) },
     session: topicSession,
     active: focused && appActive,
     focused,
     detail,
     replies: topicReplies,
+    // A previous order can still display its centered window while we fetch the first page.
+    firstWindowReady: window.entrySettled && !!visible && !pending && !failures.refresh && !repairError,
     ownsVisit: owns,
     choose: reading.choose,
     load: (target, recovery) => run({ kind: 'location', target, recovery })
@@ -335,6 +335,7 @@ export function useTopicController(input: TopicAccess) {
         : await requests.refresh(command, detail);
       if (!receipt) return outcome;
       page = receipt.page;
+      if (receipt.createdTarget && current()) intent.locateCreatedReply(receipt.createdTarget);
       if (receipt.feedback && !resuming && current()) {
         if (receipt.feedback.anchor) intent.restoreRefreshPosition(receipt.feedback.anchor);
         input.notify(receipt.feedback.message);
@@ -446,7 +447,6 @@ export function useTopicController(input: TopicAccess) {
     reading.baseline?.replyCount === undefined
       ? 0
       : Math.max(0, (detail?.replyCount ?? 0) - reading.baseline.replyCount);
-  const pending = progress?.isCurrent() ? progress.read : undefined;
   function loadEdge(edge: ReplyWindowEdge, options?: { silent?: boolean }) {
     const position = cursors[edge];
     if (!position) return Promise.resolve<ReadResumeOutcome>('stale');
@@ -460,7 +460,7 @@ export function useTopicController(input: TopicAccess) {
     ...quotes,
     foreground,
     ...(openingPage && { openingPage }),
-    requestReplyLocation: intent.requestReplyLocation,
+    requestLocation: intent.requestLocation,
     cancelReplyLocation: intent.cancel,
     readingEntry: intent.entry,
     readingRuntime:

@@ -48,12 +48,16 @@ describe('account session store', () => {
       identityTrust: 'unknown',
       currentUser: { id: '7' }
     });
-    await expect(saveAccountSessionSnapshot(snapshot, () => false)).resolves.toBe(false);
+    await expect(saveAccountSessionSnapshot(snapshot, { isCurrent: () => false, completeHandoff: true })).resolves.toBe(
+      false
+    );
     await expect(loadAccountSessionSnapshot('linuxdo')).resolves.toMatchObject({ handoffPending: true });
     vi.mocked(AsyncStorage.setItem).mockRejectedValueOnce(new Error('storage failure'));
-    await expect(saveAccountSessionSnapshot(snapshot, () => true)).rejects.toThrow('storage failure');
+    await expect(
+      saveAccountSessionSnapshot(snapshot, { isCurrent: () => true, completeHandoff: true })
+    ).rejects.toThrow('storage failure');
     await expect(loadAccountSessionSnapshot('linuxdo')).resolves.toMatchObject({ handoffPending: true });
-    await saveAccountSessionSnapshot(snapshot, () => true);
+    await saveAccountSessionSnapshot(snapshot, { isCurrent: () => true, completeHandoff: true });
     await expect(loadAccountSessionSnapshot('linuxdo')).resolves.toEqual({ ...snapshot, identityTrust: 'unknown' });
   });
 
@@ -70,7 +74,7 @@ describe('account session store', () => {
     await entered.promise;
     vi.mocked(AsyncStorage.setItem).mockClear();
     let current = true;
-    const completion = saveAccountSessionSnapshot(snapshot, () => current);
+    const completion = saveAccountSessionSnapshot(snapshot, { isCurrent: () => current, completeHandoff: true });
     try {
       await expect(loadAccountSessionSnapshot('nodeseek')).resolves.toBeNull();
       current = false;
@@ -100,7 +104,7 @@ describe('account session store', () => {
       });
       await saveAccountSessionSnapshot(
         { site, status: 'anonymous', identityTrust: 'none', cookieSummary: [], isVerifying: false },
-        () => true
+        { isCurrent: () => true, completeHandoff: true }
       );
       await expect(loadAccountSessionSnapshot(site)).resolves.toMatchObject({
         status: 'anonymous',

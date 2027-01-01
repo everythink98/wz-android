@@ -43,8 +43,6 @@ import { notificationAdapters } from './notificationAdapters';
 import type { NormalizedReplyImageAsset } from './imageUpload';
 import type { YaohuoImageBed } from '@/sources/yaohuo/imageUpload';
 import {
-  RequestCanceledError,
-  withAbortableTimeout,
   withRequestBeforeSend,
   type Fetcher,
   type RequestDispatchState,
@@ -148,21 +146,6 @@ type NotificationWriteRequest = {
   dispatchState: RequestDispatchState;
 };
 
-function isReadRequest(init?: RequestInit) {
-  return /^(GET|HEAD)$/i.test(init?.method ?? 'GET');
-}
-
-function trackNotificationWrite(
-  access: NotificationAdapterAccess,
-  dispatchState: RequestDispatchState
-): NotificationAdapterAccess {
-  const write = withRequestBeforeSend(access.fetcher, () => assertNotAborted(access.signal), dispatchState);
-  return {
-    ...access,
-    fetcher: (url, init) => (isReadRequest(init) ? access.fetcher : write)(url, init)
-  };
-}
-
 function linuxDoRequestOptions(access: NotificationAdapterAccess, signal?: AbortSignal) {
   return { fetcher: access.fetcher, signal, userAgent: access.userAgent || '' };
 }
@@ -226,26 +209,26 @@ export function createNotificationGateway({
     const receiptDispatch = receiptMethod ? dispatch : undefined;
     const trace = beginDiagnosticTrace('source', operation, { source, parentTraceId: parentTrace?.traceId });
     const read = notificationAccess[operation] === 'read';
-    const route = captureReadRoute(getReadRouteSignal);
     const requestEpoch = read ? (expectedSessionEpoch ?? requestSessionEpoch(source)) : expectedSessionEpoch;
     const accessAllowed = read ? privateAccessAllowed : privateWriteAllowed;
     let identityKey = expectedIdentityKey;
-    const accessError = (phase: 'request' | 'result') => {
+    const accessError = () => {
       assertNotAborted(signal);
-      if (route.signal?.aborted && (phase === 'request' || !dispatch?.mayHaveSent)) return new RequestCanceledError();
       if (!sourceAllowed(source))
         return Object.assign(new Error('内容源已停用'), { reason: 'source-disabled', source });
       if (requestSessionEpoch(source) !== requestEpoch || (identityKey && !accessAllowed(source, identityKey)))
         return staleNotificationAccess(source);
     };
-    const checkAccess = (phase: 'request' | 'result', failure?: unknown) => {
-      const error = accessError(phase);
+    const checkAccess = (failure?: unknown) => {
+      const error = accessError();
       if (!error) return;
       // Retain only the rejection verdict, never the previous account's message.
       if (receiptDispatch?.mayHaveSent && isWriteRejected(failure)) Object.assign(error, { serverRejected: true });
       throw error;
     };
-    const assertCurrent = () => checkAccess('request');
+    const route = captureReadRoute(getReadRouteSignal, checkAccess);
+    const { assertCurrent } = route;
+    const checkResult = (error?: unknown) => (dispatch?.mayHaveSent ? checkAccess(error) : assertCurrent());
     try {
       if (requestEpoch === undefined || (!read && !expectedIdentityKey)) throw staleNotificationAccess(source);
       assertCurrent();
@@ -259,7 +242,7 @@ export function createNotificationGateway({
         try {
           return await authenticatedTransport(input, init);
         } catch (error) {
-          if (forumSessionFailure(error) !== 'http-401' || accessError('request')) throw error;
+          if (forumSessionFailure(error) !== 'http-401' || route.signal?.aborted || accessError()) throw error;
           if (await accountRecheck.canResume(init?.method, init?.signal ?? signal, route.signal)) {
             assertCurrent();
             return authenticatedTransport(input, init);
@@ -267,26 +250,22 @@ export function createNotificationGateway({
           throw error;
         }
       };
-      const transport = withDiagnosticFetcher(
-        trace,
-        withRequestBeforeSend(source === 'linuxdo' ? linuxDoTransport : authenticatedTransport, assertCurrent)
+      const fetcher = route.messageFetcher(
+        withDiagnosticFetcher(trace, source === 'linuxdo' ? linuxDoTransport : authenticatedTransport),
+        signal,
+        {
+          // Policy and upload already track their own PUT and POST respectively.
+          dispatch: operation === 'notification-policy' || operation === 'notification-upload' ? undefined : dispatch,
+          onResponse(method) {
+            if (!receiptDispatch?.mayHaveSent || method !== receiptMethod) checkResult();
+          }
+        }
       );
-      const fetcher: Fetcher = async (input, init) => {
-        // A private write can start with several reads. A route change must
-        // retire those reads before dispatch, without discarding a sent receipt.
-        const ready = route.bindRoute();
-        if (ready) await withAbortableTimeout(ready, { signal: init?.signal ?? signal });
-        const response = await transport(input, init);
-        // Keep the original delivery receipt even when the session closes while the write is in flight.
-        if (!receiptDispatch?.mayHaveSent || init?.method !== receiptMethod)
-          checkAccess(isReadRequest(init) ? 'request' : 'result');
-        return response;
-      };
       let result: T;
       try {
         result = await run({ ...access, fetcher, ...(signal ? { signal } : {}) }, adapters[source], assertCurrent);
       } catch (error) {
-        checkAccess('result', error);
+        checkResult(error);
         if (!accountRecheck.requested) {
           reportForumSessionFailure(
             forumSessionFailure(error),
@@ -297,7 +276,7 @@ export function createNotificationGateway({
         }
         throw error;
       }
-      if (!receiptDispatch?.mayHaveSent) checkAccess('result');
+      if (!receiptDispatch?.mayHaveSent) checkResult();
 
       const summary = sourceDiagnosticSummary(result);
       const fields = summarize(result);
@@ -567,13 +546,7 @@ export function createNotificationGateway({
         item.source,
         'notification-mark-read',
         request,
-        (access, adapter) =>
-          adapter.markRead(
-            item,
-            detail,
-            trackNotificationWrite(access, request.dispatchState),
-            request.privateTopicTimings
-          ),
+        (access, adapter) => adapter.markRead(item, detail, access, request.privateTopicTimings),
         confirmationSummary
       );
     },
@@ -585,7 +558,7 @@ export function createNotificationGateway({
         request,
         async (access, adapter) => {
           if (!content.trim()) throw new Error('请输入回复内容');
-          return adapter.replyToConversation(item, content, trackNotificationWrite(access, request.dispatchState));
+          return adapter.replyToConversation(item, content, access);
         },
         (receipt) => ({ isConfirmed: replyAccepted(receipt) })
       );
@@ -674,7 +647,7 @@ export function createNotificationGateway({
     async recordLinuxDoTemplateUse(id: string, request: NotificationWriteRequest) {
       return runWithAccess('linuxdo', 'notification-template-use', request, async (access) =>
         (await loadLinuxDoTemplatesModule()).recordLinuxDoTemplateUse({
-          ...linuxDoRequestOptions(trackNotificationWrite(access, request.dispatchState), request.signal),
+          ...linuxDoRequestOptions(access, request.signal),
           id
         })
       );
@@ -687,9 +660,7 @@ export function createNotificationGateway({
         request,
         async (access, adapter) => {
           const markAllRead = adapter.markAllRead;
-          return markAllRead
-            ? markAllRead(trackNotificationWrite(access, request.dispatchState))
-            : { confirmed: false, message: '该站点需要逐条打开消息' };
+          return markAllRead ? markAllRead(access) : { confirmed: false, message: '该站点需要逐条打开消息' };
         },
         confirmationSummary
       );

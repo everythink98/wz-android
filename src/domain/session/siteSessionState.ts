@@ -26,29 +26,19 @@ export type AccountStatusObservation = {
 export type AccountSessionSnapshot = SiteSessionState & {
   restoreFailed?: true;
   identityTrust: IdentityTrust;
-  handoffPending?: true;
+  // A website observation can identify an account without authorizing its use.
+  handoffPending?: true | 'choice';
   logoutPending?: true;
 };
 
-export type SiteSessionViewModel = {
-  site: SessionSite;
-  status: SiteSessionStatus;
+export type SiteSessionViewModel = AccountSessionSnapshot & {
   statusLabel: string;
   summaryLabel: string;
-  cookieSummary: string[];
   isLoggedIn: boolean;
-  isVerifying: boolean;
   hasConfirmedAccount: boolean;
   localRestorePending?: true;
   restoredAccountPending?: true;
-  handoffPending?: true;
   loggingOut?: true;
-  restoreFailed?: true;
-  logoutPending?: true;
-  identityTrust: IdentityTrust;
-  currentUser?: UserIdentity;
-  lastVerifiedAt?: string;
-  lastError?: string;
 };
 export type SiteSessionViewModels = Record<SessionSite, SiteSessionViewModel>;
 
@@ -189,7 +179,7 @@ export function accountSessionSnapshotFromObservation(
   } else {
     snapshot = { ...session, identityTrust: 'unknown' };
   }
-  if (previous.handoffPending) snapshot.handoffPending = true;
+  if (previous.handoffPending) snapshot.handoffPending = snapshot.currentUser ? previous.handoffPending : true;
   return snapshot;
 }
 
@@ -312,30 +302,21 @@ export function createAccountSessionViewModel(snapshot: AccountSessionSnapshot):
   const { status, logoutPending } = snapshot;
   const statusLabel = Object.hasOwn(statusLabels, status) ? statusLabels[status] : statusLabels.anonymous;
   let summaryLabel = statusLabel;
-  if (logoutPending) summaryLabel = '退出待确认';
+  if (snapshot.restoreFailed) summaryLabel = snapshot.isVerifying ? '正在读取本地账号' : '本地账号读取失败';
+  else if (logoutPending) summaryLabel = '退出待确认';
+  else if (snapshot.handoffPending === 'choice') summaryLabel = '请打开登录页确认账号';
   else if (access.identityTrust === 'unknown') summaryLabel = snapshot.lastError ? '暂时无法确认' : '账号状态尚未核对';
   else if (status === 'anonymous' && snapshot.site === 'linuxdo') summaryLabel = '匿名可用';
   else if (status === 'verification-required' && snapshot.lastError) summaryLabel = snapshot.lastError;
 
-  const view: SiteSessionViewModel = {
-    site: snapshot.site,
-    status,
+  return {
+    ...snapshot,
     statusLabel,
     summaryLabel,
-    cookieSummary: snapshot.cookieSummary,
     isLoggedIn: status === 'logged-in',
-    isVerifying: snapshot.isVerifying,
     hasConfirmedAccount: access.hasConfirmedAccount,
     identityTrust: access.identityTrust
   };
-  if (snapshot.currentUser) view.currentUser = snapshot.currentUser;
-  if (snapshot.lastVerifiedAt) view.lastVerifiedAt = snapshot.lastVerifiedAt;
-  if (snapshot.lastError) view.lastError = snapshot.lastError;
-  if (snapshot.handoffPending) view.handoffPending = true;
-  if (logoutPending) view.logoutPending = true;
-  return snapshot.restoreFailed
-    ? { ...view, restoreFailed: true, summaryLabel: snapshot.isVerifying ? '正在读取本地账号' : '本地账号读取失败' }
-    : view;
 }
 
 export function confirmedNodeSeekUserId(state: SiteSessionViewModel) {

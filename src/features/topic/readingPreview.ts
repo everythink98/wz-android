@@ -61,7 +61,7 @@ export function useReadingPreview(
   const {
     topic,
     access,
-    input: { readGateway, focused, location }
+    input: { readGateway, focused, location, topicSession }
   } = visit;
   const { initial, topicQueryKey: topicKey, readingScope } = admission;
   const runtime = readGateway.reading;
@@ -82,7 +82,9 @@ export function useReadingPreview(
       return { page, request };
     }
   };
-  const active = !!initial && focused && !location && runtime.scope() === readingScope;
+  // The speculative window and both of its cursors are in ascending order.
+  const active =
+    !!initial && focused && !location && topicSession.state.replyOrder === 'oldest' && runtime.scope() === readingScope;
   useQuery({ ...options, subscribed: active, enabled: active && !client.getQueryData(topicKey), gcTime: 0 });
   return async (target: ReplyLocationTarget, isCurrent: () => boolean) => {
     if (!active || !target.readingResume || target.floor !== initial.floor) return;

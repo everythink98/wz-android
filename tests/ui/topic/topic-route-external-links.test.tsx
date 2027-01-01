@@ -125,6 +125,7 @@ function setup(opening: TopicDetail | null = detail, routeTopic: Topic = opening
     appActive: true,
     contentWidth: 360,
     ensureNetworkProxyReady: async () => undefined,
+    getReadRouteSignal: async () => new AbortController().signal,
     fetcher: unexpectedFetch,
     networkProxyWebViewBlockMessage: '',
     nodeSeekMediaUserAgent: '',
@@ -306,36 +307,28 @@ describe('Topic Route external links', () => {
       ...detail,
       contentHtml: '<p><a class="forum-floor-link" href="https://www.nodeseek.com/post-42-1#3">打开本主题3楼</a></p>'
     };
-    const { view, onUrl } = await setup(opening).mount(
-      {},
-      { locationRequestId: 7, location: { kind: 'reply', target: { floor: 5 } } }
-    );
+    const { runtime, mount } = setup(opening);
+    const getReplies = jest.spyOn(runtime.account.readGateway, 'getReplies').mockRejectedValue(new Error('offline'));
+    const { view, onUrl } = await mount({}, { location: { kind: 'reply', target: { floor: 5 } } });
+    const targets = () => getReplies.mock.calls.map(([request]) => request.position);
+    const initial = { kind: 'target', target: { floor: 5 } };
+    const link = { kind: 'target', target: { floor: 3, pageHint: 1 } };
+    await waitFor(() => expect(targets()).toEqual([initial]));
     const press = () => fireEvent.press(view.getByText(linkTitle));
     await press();
-    const destination = {
-      location: { kind: 'reply', target: { floor: 3, pageHint: 1 } },
-      locationRequestId: expect.any(Number)
-    };
-    const first = navigationRef.getCurrentRoute()?.params;
-    expect(first).toMatchObject(destination);
-    expect(first).not.toMatchObject({ locationRequestId: 7 });
+    await waitFor(() => expect(targets()).toEqual([initial, link]));
     await press();
-    const before = navigationRef.getCurrentRoute()?.params;
-    expect(before).toMatchObject(destination);
-    expect(before).not.toEqual(first);
+    await waitFor(() => expect(targets()).toEqual([initial, link, link]));
     await act(async () => {
       onUrl({ url: 'https://linux.do/t/176543' });
       expect(navigationRef.getCurrentRoute()?.params).toMatchObject({ topic: { id: '176543' } });
       await fireEvent.press(view.getByText(linkTitle, { includeHiddenElements: true }));
     });
-    expect(navigationRef.getRootState()?.routes.at(-2)?.params).toEqual(before);
+    expect(targets()).toEqual([initial, link, link]);
 
     await act(() => navigationRef.goBack());
     await press();
-    const after = navigationRef.getCurrentRoute()?.params;
-    expect(after).toMatchObject(destination);
-    expect(after).not.toEqual(before);
-    expect(after).not.toEqual(first);
+    await waitFor(() => expect(targets()).toEqual([initial, link, link, link]));
   });
 
   it.each(['分享链接', '复制链接'] as const)(

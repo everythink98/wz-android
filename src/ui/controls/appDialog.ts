@@ -74,15 +74,27 @@ export const AppDialog = {
       onDismiss
     });
   },
-  ask(title: string, message: string, action: Omit<DialogButton, 'onPress'>, options: ConfirmationOptions) {
-    return new Promise<boolean>((resolve) =>
-      AppDialog.confirm(
+  choose<const T>(
+    title: string,
+    message: string,
+    choices: (Omit<DialogButton, 'onPress'> & { value: T })[],
+    { signal, cancelLabel = '取消' }: Partial<ConfirmationOptions> = {}
+  ) {
+    return new Promise<T | undefined>((resolve) => {
+      const cancel = () => resolve(undefined);
+      AppDialog.show(
         title,
         message,
-        { ...action, onPress: () => resolve(true) },
-        { ...options, onDismiss: () => resolve(false) }
-      )
-    );
+        [
+          { text: cancelLabel, style: 'cancel', onPress: cancel },
+          ...choices.map(({ value, ...button }) => ({ ...button, onPress: () => resolve(value) }))
+        ],
+        { signal, onDismiss: cancel }
+      );
+    });
+  },
+  async ask(title: string, message: string, action: Omit<DialogButton, 'onPress'>, options: ConfirmationOptions) {
+    return (await AppDialog.choose(title, message, [{ ...action, value: true }], options)) === true;
   },
   dismiss() {
     if (!active) return false;

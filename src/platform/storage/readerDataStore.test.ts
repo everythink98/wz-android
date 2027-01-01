@@ -2,7 +2,7 @@
 import { sqliteParameters } from '../../../tests/helpers/sqliteParameters';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { topicKey } from '@/domain/forum/entityKeys';
@@ -266,6 +266,18 @@ function replaceStoredRecord(
 function closeTestConnections() {
   for (const connection of harness.connections) connection.close();
   harness.connections = [];
+}
+
+async function withFreshLibrary(run: () => Promise<void>) {
+  closeTestConnections();
+  const source = harness.directory;
+  harness.directory = mkdtempSync(join(source, 'receiving-library-'));
+  try {
+    await run();
+  } finally {
+    harness.directory = source;
+    closeTestConnections();
+  }
 }
 
 function setStoredVersion(version: number) {
@@ -976,10 +988,7 @@ describe('reader data storage authority', () => {
     await source.importReaderDataBackup(JSON.stringify({ version: 2, history }));
     closeTestConnections();
     const relay = await (await reopen()).exportReaderDataBackup();
-    const original = harness.directory;
-    harness.directory = join(original, 'receiving-library');
-    mkdirSync(harness.directory);
-    try {
+    await withFreshLibrary(async () => {
       const receiver = await openLoadedStore();
       await receiver.commitReaderCommand({ type: 'visit', topic: item, at });
       await receiver.importReaderDataBackup(relay);
@@ -992,9 +1001,7 @@ describe('reader data storage authority', () => {
       await restarted.importReaderDataBackup(relay);
       expect(await exportedData(restarted)).toEqual(backup);
       expectStoredBytes(JSON.stringify(backup));
-    } finally {
-      harness.directory = original;
-    }
+    });
   });
 
   it.each(['2026-05-18T11:34:13.000Z', ''])(
@@ -2323,11 +2330,16 @@ describe('reader data storage authority', () => {
       authorAvatar: 'https://cdn.example.com/avatar.png'
     });
     expect(saved.favorites['linuxdo:1'].topic.url).toBe('https://linux.do/t/1');
-    expect(saved.followedUsers['linuxdo:alice'].user).toMatchObject({
-      id: '88',
-      url: 'https://linux.do/u/alice',
-      avatar: 'https://cdn.example.com/user.png'
-    });
+    expect(Object.values(saved.followedUsers)).toMatchObject([
+      {
+        user: {
+          id: '88',
+          username: 'alice',
+          url: 'https://linux.do/u/alice',
+          avatar: 'https://cdn.example.com/user.png'
+        }
+      }
+    ]);
     expect(saved.deletedRecords.followedUsers).toEqual(incoming.deletedRecords.followedUsers);
     expect(saved.settings).toEqual({
       ...local.settings,
@@ -2496,7 +2508,17 @@ describe('reader data storage authority', () => {
       for (const json of [older('previous'), active, older('previous')])
         expect((await store.importReaderDataBackup(json)).counts.followedUsers).toBe(0);
       // Same digits without a verified id still describe a legacy username.
-      expect((await store.importReaderDataBackup(older('888'))).counts.followedUsers).toBe(1);
+      const legacy = await store.importReaderDataBackup(older('888'));
+      expect(legacy.counts.followedUsers).toBe(1);
+      expect(isUserFollowed(legacy, user)).toBe(false);
+      const [unverified] = (await store.queryReaderPage(request)).records;
+      if (!unverified || !('user' in unverified)) throw new Error('Missing legacy follow');
+      const refollow = { type: 'follow', user, enabled: true, at: '2026-10-03T00:00:00Z' } as const;
+      await expect(store.commitReaderCommand(refollow)).rejects.toThrow('关注列表');
+      await store.commitReaderCommand({ type: 'unfollow', record: unverified, at: '2026-10-02T00:00:00Z' });
+      await store.commitReaderCommand(refollow);
+      await store.commitReaderCommand({ type: 'unfollow', record: unverified, at: '2026-10-04T00:00:00Z' });
+      expect(isUserFollowed(await store.importReaderDataBackup(older('888')), user)).toBe(true);
       expectStoredBytes(await store.exportReaderDataBackup());
     }
   );
@@ -2520,11 +2542,7 @@ describe('reader data storage authority', () => {
       expectStoredBytes(removal);
       expect((await source.importReaderDataBackup(follow(removed))).counts.followedUsers).toBe(0);
       expect((await source.importReaderDataBackup(follow(kept))).counts.followedUsers).toBe(1);
-      closeTestConnections();
-      const original = harness.directory;
-      harness.directory = join(original, 'other-owner');
-      mkdirSync(harness.directory);
-      try {
+      await withFreshLibrary(async () => {
         const target = await openLoadedStore();
         const state = await target.importReaderDataBackup(follow(kept));
         expect(await target.importReaderDataBackup(removal)).toEqual(state);
@@ -2537,11 +2555,41 @@ describe('reader data storage authority', () => {
           expect(await restarted.exportReaderDataBackup()).toBe(result);
         }
         expect((await restarted.queryReaderPage(request)).records).toMatchObject([{ user: { username: kept } }]);
-      } finally {
-        harness.directory = original;
-      }
+      });
     }
   );
+
+  it('keeps local refollows recoverable across an untyped removal and clock skew (USER-02, DATA-03)', async () => {
+    const store = await openLoadedStore();
+    const user = { ...testForumUser('linuxdo', 'alice', 'alice'), linuxDoUserId: 757 };
+    const markers = { 'linuxdo:757': at, 'linuxdo:alice': at };
+    await store.importReaderDataBackup(JSON.stringify({ version: 2, deletedRecords: { followedUsers: markers } }));
+    const before = await store.exportReaderDataBackup();
+    const refollow = (offset: number) =>
+      store.commitReaderCommand({
+        type: 'follow',
+        user,
+        enabled: true,
+        at: new Date(Date.parse(at) + offset).toISOString()
+      });
+    for (const offset of [-1000, 0]) {
+      await expect(refollow(offset)).rejects.toThrow('删除标记');
+      expect(await store.exportReaderDataBackup()).toBe(before);
+    }
+
+    await refollow(1000);
+    const active = await store.exportReaderDataBackup();
+    expect(JSON.parse(active).deletedRecords.followedUsers).toEqual(markers);
+    const history = JSON.stringify({ version: 2, history: { [topicKey(topic)]: { topic, savedAt: at } } });
+    expect((await store.importReaderDataBackup(history)).counts).toMatchObject({ history: 1, followedUsers: 1 });
+    await withFreshLibrary(async () => {
+      const target = await reopen();
+      for (const backup of [active, before, active]) {
+        expect(isUserFollowed(await target.importReaderDataBackup(backup), user)).toBe(true);
+        expect(await target.exportReaderDataBackup()).toBe(active);
+      }
+    });
+  });
 
   it.each([false, true])(
     'aborts an ambiguous old numeric removal without applying unrelated changes (import removal %s, DATA-03)',
@@ -2771,11 +2819,7 @@ describe('reader data storage authority', () => {
       at: removedAt
     });
     const removal = await source.exportReaderDataBackup();
-    closeTestConnections();
-    const original = harness.directory;
-    harness.directory = join(original, 'receiving-library');
-    mkdirSync(harness.directory);
-    try {
+    await withFreshLibrary(async () => {
       const receiver = await openLoadedStore();
       await receiver.importReaderDataBackup(first);
       expect((await receiver.importReaderDataBackup(second)).counts.followedUsers).toBe(2);
@@ -2797,9 +2841,7 @@ describe('reader data storage authority', () => {
       await restarted.importReaderDataBackup(follow('88', 'new-name', '2026-11-01T00:00:00Z'));
       expect((await restarted.importReaderDataBackup(removal)).counts.followedUsers).toBe(2);
       expectStoredBytes(await restarted.exportReaderDataBackup());
-    } finally {
-      harness.directory = original;
-    }
+    });
   });
 
   it.each([false, true])(
@@ -3070,12 +3112,19 @@ describe('reader data storage authority', () => {
     // One metadata row for the merge and one for the resulting membership.
     expect(reads).toBeLessThanOrEqual(2);
 
-    const incoming: ReaderData = JSON.parse(backup);
+    await store.commitReaderCommand({
+      type: 'follow',
+      user: { ...testForumUser('linuxdo', 'alice', 'alice'), linuxDoUserId: 88 },
+      enabled: true,
+      at
+    });
+    const beforeHistory = totalChanges(db);
+    const incoming = await exportedData(store);
     incoming.history['nodeseek:70']!.savedAt = '2026-09-11T00:00:00.000Z';
     incoming.history['nodeseek:70']!.topic.title = title;
-    await store.importReaderDataBackup(JSON.stringify(incoming));
-    // A newer visit can leave the byte count unchanged.
-    expect(totalChanges(db) - before).toBeLessThanOrEqual(2);
+    await store.importReaderDataBackup(JSON.stringify({ version: 2, history: incoming.history }));
+    // A newer visit can leave the byte count unchanged. Unrelated follows need no writes.
+    expect(totalChanges(db) - beforeHistory).toBeLessThanOrEqual(2);
     const saved = await (await reopen()).exportReaderDataBackup();
     const actual: ReaderData = JSON.parse(saved);
     expect(actual).toEqual(incoming);
@@ -3425,10 +3474,7 @@ describe('reader data storage authority', () => {
     const exported = await store.exportReaderDataBackup();
     await store.commitReaderCommand({ type: 'clear-history', confirmedHistory: data.history, at });
     expect((await store.importReaderDataBackup(exported)).counts.history).toBe(0);
-    const sourceDirectory = harness.directory;
-    harness.directory = join(sourceDirectory, 'fresh-install');
-    mkdirSync(harness.directory);
-    try {
+    await withFreshLibrary(async () => {
       const fresh = await reopen();
       expect((await fresh.loadReaderState()).counts.history).toBe(0);
       expect((await fresh.importReaderDataBackup(exported)).counts.history).toBe(5002);
@@ -3443,9 +3489,7 @@ describe('reader data storage authority', () => {
       });
       await fresh.commitReaderCommand({ type: 'visit', topic: { ...topic, id: 'another' }, at });
       expect((await fresh.loadReaderState()).counts.history).toBe(5000);
-    } finally {
-      harness.directory = sourceDirectory;
-    }
+    });
   });
 
   it.each(['settings', 'records'])('restores only explicit source flags from a %s backup (DATA-03)', async (kind) => {

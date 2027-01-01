@@ -6,6 +6,8 @@ import {
   renderActions,
   mockAlertCancel,
   mockRunLinuxDoAction,
+  runLinuxDoActionActual,
+  discourseReplyPost,
   seedAndRenderReply,
   submitReplyDraft,
   setupTopicActions
@@ -15,10 +17,46 @@ import { expect, it, jest } from '@jest/globals';
 import type { ForumNotification } from '@/domain/notifications/models';
 import { appQueryClient } from '@/platform/query/serverState';
 import { LinuxDoCloudflareError } from '@/platform/network/cloudflareChallenge';
-import { RequestCanceledError } from '@/platform/network/request';
+import { prepareRequestToSend, RequestCanceledError, type Fetcher } from '@/platform/network/request';
 import { act, fireEvent, waitFor } from '../render';
 
 setupTopicActions();
+
+it.each(['target', 'csrf', 'dispatch', 'receipt', 'unchanged'])(
+  'keeps a full-topic private reply on its original route through %s (NOTIFY-02)',
+  async (phase) => {
+    const route = new AbortController();
+    const getReadRouteSignal = jest.fn(async () => route.signal);
+    const sent: string[] = [];
+    const fetcher: Fetcher = async (input, init) => {
+      const path = new URL(input).pathname;
+      const write = init?.method === 'POST';
+      if (write && phase === 'dispatch') route.abort();
+      prepareRequestToSend(init);
+      sent.push(path);
+      if (path === '/t/42.json') {
+        if (phase === 'target') route.abort();
+        return Response.json({ id: 42, archetype: 'private_message', details: { can_create_post: true } });
+      }
+      if ((!write && phase === 'csrf') || (write && phase === 'receipt')) route.abort();
+      return Response.json(write ? discourseReplyPost : { csrf: 'fixture' });
+    };
+    mockRunLinuxDoAction.mockImplementation(runLinuxDoActionActual);
+    const topicDetail = detailFor('linuxdo', {
+      isPrivateMessage: true,
+      privateMessageScope: { identityKey: 'linuxdo:123', sessionEpoch: 0 }
+    });
+    const { hook } = await seedAndRenderReply({ topicDetail, fetcher, getReadRouteSignal });
+    const body = '私信草稿';
+    await submitReplyDraft(hook, await changeReplyDraft(hook, body));
+    const delivered = phase === 'receipt' || phase === 'unchanged';
+    expect(getReadRouteSignal).toHaveBeenCalledTimes(1);
+    expect(sent).toEqual(
+      ['/t/42.json', '/session/csrf', '/posts.json'].slice(0, delivered ? 3 : phase === 'target' ? 1 : 2)
+    );
+    expect(hook.result.current.topicSession.state.replyContent).toBe(delivered ? '' : body);
+  }
+);
 
 async function openPrivateEditor(
   conversationId: string,

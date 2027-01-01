@@ -48,7 +48,7 @@ import { captureDiagnosticEvents } from '../../helpers/diagnosticEvents';
 import { projectTestAccountSessions } from '../../helpers/accountSessions';
 import { describe, expect, it, jest } from '@jest/globals';
 import { focusManager } from '@tanstack/react-query';
-import { AppDialog } from '@/ui/controls/appDialog';
+import { AppDialog, attachDialogHost, type DialogRequest } from '@/ui/controls/appDialog';
 import { act, waitFor } from '@testing-library/react-native';
 import { waitForState, actStart, actAndWait, actResolveAndWait } from '../../helpers/actAndWait';
 import * as DocumentPicker from 'expo-document-picker';
@@ -459,6 +459,8 @@ describe('topic reply changes', () => {
     'public',
     'revoked',
     'revoked after upload',
+    'route changed during upload',
+    'route changed during save',
     'other post',
     'other topic',
     'other session'
@@ -473,13 +475,17 @@ describe('topic reply changes', () => {
     });
     let sessionCurrent = true;
     let canEdit = outcome !== 'revoked';
+    const route = new AbortController();
+    let saving = false;
     const post = { id: editableReply.commentId, topic_id: 42, post_number: editableReply.floor, can_edit: true };
     const fetcher = linuxDoCsrfFetcher((url, init) => {
       const rules = linuxDoUploadRuleResponse(url, '123');
+      if (rules && outcome === 'route changed during upload') route.abort();
       if (rules) return rules;
       const path = new URL(String(url)).pathname;
       if (path === '/t/42/2.json') {
         if (outcome === 'other session') sessionCurrent = false;
+        if (saving && outcome === 'route changed during save') route.abort();
         return Response.json({
           id: outcome === 'other topic' ? 43 : 42,
           archetype: outcome === 'public' ? 'regular' : 'private_message',
@@ -499,6 +505,7 @@ describe('topic reply changes', () => {
       topicDetail: opening,
       topicReplies: [editableReply],
       fetcher,
+      getReadRouteSignal: async () => (route.signal.aborted ? new AbortController() : route).signal,
       isWritableSessionTicketCurrent: () => sessionCurrent
     });
     await actAndWait(() => hook.result.current.actions.editReply(editableReply));
@@ -506,7 +513,8 @@ describe('topic reply changes', () => {
     let snapshot = await changeReplyDraft(hook, 'private edit draft');
     expect(hook.result.current.topicSession.state.replyContent).toBe('private edit draft');
     const markup = await act(async () => hook.result.current.actions.uploadReplyImageMarkup());
-    const uploaded = outcome === 'valid' || outcome === 'revoked after upload';
+    const uploaded =
+      outcome === 'valid' || outcome === 'revoked after upload' || outcome === 'route changed during save';
     if (uploaded) {
       expect(markup).toContain('upload://edit.png');
       snapshot = await changeReplyDraft(hook, 'private edit draft ' + markup);
@@ -522,7 +530,10 @@ describe('topic reply changes', () => {
         expect(hook.result.current.topicSession.state.replyEditRecovery).toBe('private edit draft')
       );
     }
-    await submitReplyDraft(hook, snapshot);
+    if (outcome !== 'route changed during upload') {
+      saving = true;
+      await submitReplyDraft(hook, snapshot);
+    }
     if (uploaded) {
       const requests = fetcher.mock.calls
         .map(([url, init]) => [init?.method ?? 'GET', new URL(String(url)).pathname])
@@ -537,11 +548,12 @@ describe('topic reply changes', () => {
       ]);
       const upload = fetcher.mock.calls.find(([, init]) => init?.method === 'POST')?.[1]?.body;
       expect(upload instanceof FormData && upload.get('for_private_message')).toBe('true');
-      if (outcome === 'revoked after upload')
+      if (outcome !== 'valid')
         expect(hook.result.current.topicSession.state.replyContent).toBe('private edit draft ' + markup);
       return;
     }
-    expect(fetchPathnames(fetcher)).toContain('/t/42/2.json');
+    if (outcome === 'route changed during upload') expect(route.signal.aborted).toBe(true);
+    else expect(fetchPathnames(fetcher)).toContain('/t/42/2.json');
     expect(fetcher.mock.calls.filter(([, init]) => init?.method === 'POST' || init?.method === 'PUT')).toHaveLength(0);
     if (outcome === 'other session') {
       expect(hook.result.current.topicSession.state.replyEditRecovery).toBe('private edit draft');
@@ -1664,16 +1676,19 @@ describe('topic reply changes', () => {
       events
         .filter((event) => event.area === 'reply' && event.operation === 'delete' && event.phase === 'finish')
         .map((event) => event.outcome);
-    const alert = captureAlert();
+    const show = jest.fn<(dialog: DialogRequest | null) => void>();
     const receipt = Promise.withResolvers<Record<string, unknown>>();
     mockRunLinuxDoAction.mockImplementationOnce(async () => receipt.promise);
     const { hook } = await seedAndRender({
       topicDetail: detailFor('linuxdo', { replies: [reply] }),
       topicReplies: [reply]
     });
+    const detach = attachDialogHost(show);
     const open = () => {
       hook.result.current.actions.deleteReply(reply);
-      return { confirm: alert.button({ text: '删除' })!, dismiss: alert.dismiss()! };
+      const dialog = show.mock.lastCall![0]!;
+      const button = dialog.buttons.find((candidate) => candidate.text === '删除')!;
+      return { confirm: () => dialog.press(button), dismiss: dialog.dismiss };
     };
     try {
       await act(async () => {
@@ -1681,8 +1696,8 @@ describe('topic reply changes', () => {
         canceled.dismiss();
         canceled.confirm();
         const first = open();
-        const second = open();
         first.confirm();
+        const second = open();
         first.dismiss();
         first.confirm();
         second.confirm();
@@ -1690,6 +1705,7 @@ describe('topic reply changes', () => {
       expect(outcomes()).toEqual(['canceled', 'blocked']);
       expect(mockRunLinuxDoAction).toHaveBeenCalledTimes(1);
     } finally {
+      detach();
       await act(async () => receipt.resolve({ success: true }));
     }
     expect(outcomes()).toEqual(['canceled', 'blocked', 'success']);

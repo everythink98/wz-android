@@ -4,10 +4,11 @@ import type { WritableSessionTicket } from '@/domain/session/writableSessionGate
 import { type DiagnosticTrace } from '@/platform/diagnostics/diagnosticPolicy';
 import { markDiagnosticStage, withDiagnosticFetcher } from '@/platform/diagnostics/diagnostics';
 import { readManagedCookieHeader } from '@/platform/network/managedCookies';
-import type { RequestDispatchState, UploadProgressEvent } from '@/platform/network/request';
+import type { Fetcher, RequestDispatchState, UploadProgressEvent } from '@/platform/network/request';
 import { RequestCanceledError, withRequestBeforeSend } from '@/platform/network/request';
 import { isConfirmedUploadRejection } from '@/platform/network/uploadOutcome';
 import { materializePendingNodeSeekPolls, PendingNodeSeekPollError } from '@/sources/pendingNodeSeekPolls';
+import { captureReadRoute, isReadRequest } from '@/sources/readSession';
 import { extractYaohuoSid, readLinuxDoReplyEditTarget, readLinuxDoReplyTarget } from '@/sources/replyContent';
 import { replyAccepted, type ReplyWriteReceipt } from '@/domain/forum/replyReceipt';
 import { discourseReplyChangeReceipt } from '@/sources/replyReceipt';
@@ -39,6 +40,7 @@ import {
   writeDeliveryOutcome
 } from './topicActionDelivery';
 import type { TopicActionsRuntime, TopicWriteControls } from './topicActionRuntime';
+import { privateReplyTarget } from './replyTarget';
 
 type SiteWriteArgs = [trace: DiagnosticTrace, ticket: WritableSessionTicket];
 type BeforeSend = { beforeSend: () => void };
@@ -57,6 +59,7 @@ type YaohuoCall =
 type ReplyWriteOptions = BeforeSend & WithReceipt & { replyTopic: Topic };
 type UploadOptions = BeforeSend &
   InteractionDelivery & {
+    uploadFetcher: Fetcher;
     replyTopic: Topic;
     editedReply?: ReplyEditTarget;
     signal: AbortSignal;
@@ -72,10 +75,14 @@ type LinuxDoCall =
 export function useTopicSiteRequests(
   {
     getNodeSeekUserAgent,
+    getReadRouteSignal,
     linuxDoUserAgent,
     openLogin,
     notify
-  }: Pick<TopicActionsRuntime, 'getNodeSeekUserAgent' | 'linuxDoUserAgent' | 'openLogin' | 'notify'>,
+  }: Pick<
+    TopicActionsRuntime,
+    'getNodeSeekUserAgent' | 'getReadRouteSignal' | 'linuxDoUserAgent' | 'openLogin' | 'notify'
+  >,
   {
     assertWritableTicket,
     currentWritableTicket,
@@ -226,6 +233,13 @@ export function useTopicSiteRequests(
     }
     return run;
   }, [assertReplyNotEnded, assertWritableTicket, reject401Fetcher]);
+  const linuxDoFetcher = useCallback(
+    (trace: DiagnosticTrace, privateMessage?: boolean, signal?: AbortSignal) => {
+      const fetcher = withDiagnosticFetcher(trace, reject401Fetcher);
+      return privateMessage ? captureReadRoute(getReadRouteSignal).messageFetcher(fetcher, signal) : fetcher;
+    },
+    [getReadRouteSignal, reject401Fetcher]
+  );
   const runLinuxDoRequest = useMemo(() => {
     function request(
       action: LinuxDoAction<'reply'>,
@@ -246,6 +260,7 @@ export function useTopicSiteRequests(
         dispatchState,
         replyTopic,
         editedReply,
+        uploadFetcher,
         signal,
         onUploadProgress
       }: Partial<ReplyWriteOptions & UploadOptions> = {}
@@ -260,15 +275,17 @@ export function useTopicSiteRequests(
           assertWritableTicket(ticket);
           beforeSend?.();
         };
-        const actionFetcher = withDiagnosticFetcher(trace, reject401Fetcher);
+        const expectPrivateMessage = privateReplyTarget(replyTopic, editedReply);
+        // Uploads start with the rules read before the file is prepared.
+        const actionFetcher = uploadFetcher ?? linuxDoFetcher(trace, expectPrivateMessage, signal);
         const read = withRequestBeforeSend(actionFetcher, assertBeforeSend);
         const write = writeFetcher(actionFetcher, assertBeforeSend, delivery ?? dispatchState);
-        const transport: Parameters<typeof runDiscourseTopicAction>[1] = {
-          fetcher: (input, init) => (init?.method && init.method !== 'GET' ? write : read)(input, init),
+        const transport = {
+          fetcher: (input, init) => (isReadRequest(init) ? read : write)(input, init),
           signal,
           onUploadProgress,
           userAgent: linuxDoUserAgent()
-        };
+        } satisfies Parameters<typeof runDiscourseTopicAction>[1];
         const finishTransport = (serverConfirmed: boolean) => {
           markDiagnosticStage(trace, 'transport', {
             source: 'linuxdo',
@@ -294,10 +311,10 @@ export function useTopicSiteRequests(
               const receipt = await submitLinuxDoReply(
                 action,
                 { ...transport, identityKey: ticket.identityKey },
-                replyTopic.isPrivateMessage === true
+                expectPrivateMessage === true
                   ? { expectPrivateMessage: true }
                   : {
-                      expectPrivateMessage: replyTopic.isPrivateMessage,
+                      expectPrivateMessage,
                       categoryId: replyTopic.categoryId,
                       sessionEpoch: ticket.sessionEpoch,
                       isCurrent: () => currentWritableTicket(ticket),
@@ -313,9 +330,9 @@ export function useTopicSiteRequests(
             }
             const options = {
               signal,
-              fetcher: withRequestBeforeSend(reject401Fetcher, assertBeforeSend),
-              linuxDoAccess: { authenticated: true, identityKey: ticket.identityKey, userAgent: linuxDoUserAgent() },
-              expectPrivateMessage: editedReply?.isPrivateMessage ?? replyTopic.isPrivateMessage
+              fetcher: read,
+              linuxDoAccess: { authenticated: true, identityKey: ticket.identityKey, userAgent: transport.userAgent },
+              expectPrivateMessage
             };
             if (editedReply) await readLinuxDoReplyEditTarget(replyTopic.id, editedReply, options);
             else await readLinuxDoReplyTarget(replyTopic.id, options);
@@ -370,8 +387,8 @@ export function useTopicSiteRequests(
       }
     }
     return request;
-  }, [assertWritableTicket, currentWritableTicket, reject401Fetcher, linuxDoUserAgent, notify, openLogin]);
-  return { runNodeSeekRequest, materializeNodeSeekPolls, runYaohuoRequest, runLinuxDoRequest };
+  }, [assertWritableTicket, currentWritableTicket, linuxDoFetcher, linuxDoUserAgent, notify, openLogin]);
+  return { runNodeSeekRequest, materializeNodeSeekPolls, runYaohuoRequest, runLinuxDoRequest, linuxDoFetcher };
 }
 
 export type TopicSiteRequests = ReturnType<typeof useTopicSiteRequests>;

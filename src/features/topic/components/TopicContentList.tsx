@@ -368,7 +368,7 @@ export const TopicContentList = memo(function TopicContentList({
     unreadReplyCount,
     loadMoreReplies: onLoadMoreReplies,
     loadPreviousReplies: onLoadPreviousReplies,
-    requestReplyLocation,
+    requestLocation,
     toggleReplyQuote: onToggleReplyQuote,
     toggleTopicBodyQuote: onToggleTopicBodyQuote
   } = read;
@@ -917,8 +917,8 @@ export const TopicContentList = memo(function TopicContentList({
     ]
   );
   const locateReply = useCallback(
-    (target: ReplyLocationTarget) => void requestReplyLocation(target),
-    [requestReplyLocation]
+    (target: ReplyLocationTarget) => void requestLocation({ kind: 'reply', target }),
+    [requestLocation]
   );
   const replyActions = useMemo(
     () => ({

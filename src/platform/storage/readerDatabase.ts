@@ -4,6 +4,7 @@ import type { Category, Topic } from '@/domain/forum/models';
 import { sourceValues } from '@/domain/forum/sourceCatalog';
 import { categoryKey, topicKey, userKey } from '@/domain/forum/entityKeys';
 import {
+  assertFollowAfterLegacyRemoval,
   createEmptyReaderData,
   mergeReaderData,
   mergeReaderBackupSettings,
@@ -901,14 +902,8 @@ export class ReaderTransaction {
     const selected = command.type === 'unfollow' ? command.record : undefined;
     const user = command.type === 'follow' ? followProfile(command.user) : command.record.user;
     const raw = userKey(user);
-    const key = followKey(user);
     const marker = followRemovalKey(user);
-    const params: Record<string, string> = {
-      $raw: raw,
-      $name: key,
-      $target: selected?.storageKey ?? raw,
-      $marker: marker
-    };
+    const params: Record<string, string> = { $raw: raw, $name: followKey(user), $marker: marker };
     const linuxDo = user.source === 'linuxdo';
     if (linuxDo) {
       params.$username = user.username;
@@ -934,12 +929,12 @@ export class ReaderTransaction {
     const rows = await this.sql.getAllAsync<Entry>(
       `WITH candidates AS (
         SELECT ${followFields}, bytes, json_extract(value,'$.followedAt') AS at, ordinal, time
-        FROM reader_records WHERE kind='followedUsers' AND (key IN ($raw,$name,$target) ${related})
+        FROM reader_records WHERE kind='followedUsers' AND (key IN ($raw,$name) ${related})
       )
       SELECT *, 0 AS deleted FROM candidates
       UNION ALL
       SELECT key, NULL, NULL, NULL, NULL, bytes, value, ordinal, time, 1 FROM reader_deleted
-      WHERE kind='followedUsers' AND (key IN ($marker,$name,$target) ${relatedRemovals})
+      WHERE kind='followedUsers' AND (key IN ($raw,$name,$marker) ${relatedRemovals})
       ORDER BY time DESC, ordinal ASC`,
       params
     );
@@ -956,6 +951,8 @@ export class ReaderTransaction {
     };
     if (command.type === 'follow' && command.enabled) {
       if (group.length) return;
+      const legacy = marker !== raw && deleted.find((row) => row.key === raw);
+      if (legacy) assertFollowAfterLegacyRemoval(command.at, JSON.parse(legacy.at));
       // Only imported profiles can retain historical activity.
       await this.put(kind, raw, { user: userSummary({ ...user, topics: [] }), followedAt: command.at });
       updateMembers([{ key: raw, ...user }, ...records]);

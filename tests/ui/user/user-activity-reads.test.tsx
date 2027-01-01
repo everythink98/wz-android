@@ -144,6 +144,59 @@ describe('linux.do saved profile ownership (USER-01, USER-02)', () => {
   const challenge = () => new Response('', { status: 403, headers: { 'cf-mitigated': 'challenge' } });
   const activity = (urls: string[]) => urls.map(laneFor).filter((lane) => lane === 'topics' || lane === 'replies');
 
+  it.each([
+    { uid: 7, lane: 'topics' },
+    { uid: 7, lane: 'replies' },
+    { uid: 8, lane: 'replies' }
+  ] as const)(
+    'resumes challenged $lane only for the same account after a profile update to UID $uid',
+    async ({ uid, lane }) => {
+      const fresh = Promise.withResolvers<Response>();
+      const details = jest
+        .fn(() => fresh.promise)
+        .mockResolvedValueOnce(summary(1))
+        .mockRejectedValueOnce(new TypeError('Network request failed'));
+      let blocked = true;
+      const fixture = setup('linuxdo', false, (url) => {
+        if (laneFor(url) === 'details') return details();
+        if (laneFor(url) === lane && blocked) return challenge();
+      });
+      const account = await mountAccount(fixture, testForumUser('linuxdo', 'alice', 'alice'));
+      await waitFor(() => expect(account.result.current.profile?.replyCount).toBe(1));
+      await actAndWait(() => account.result.current.refresh());
+      await waitFor(() => expect(account.result.current.error).toBeTruthy());
+      await account.unmount();
+
+      const page = await fixture.mount(parseForumUserLink('https://linux.do/u/alice')!);
+      try {
+        await waitFor(() => expect(fixture.requestReadVerification).toHaveBeenCalledTimes(1));
+        const [, , recovery] = fixture.requestReadVerification.mock.calls[0];
+        const updated =
+          uid === 7
+            ? summary(2)
+            : Response.json({ user_summary: { user: { id: uid, username: 'alice', name: 'Reader' }, post_count: 2 } });
+        await act(() => fresh.resolve(updated));
+        await waitFor(() =>
+          expect(page.result.current.userProfile).toMatchObject({ linuxDoUserId: uid, replyCount: 2 })
+        );
+        expect(recovery.isCurrent()).toBe(uid === 7);
+        blocked = false;
+        if (uid !== 7) {
+          await actAndWait(() => expect(recovery.resume()).resolves.toBe('stale'));
+          expect(activity(fixture.urls).sort()).toEqual(['replies', 'topics']);
+          return;
+        }
+        await actAndWait(() => expect(recovery.resume()).resolves.toBe('completed'));
+        await waitFor(() => expect(page.result.current.activity[lane].items).toHaveLength(1));
+        if (lane === 'topics') expect(page.result.current.activity.topics.nextCursor).toBe('1');
+        expect(activity(fixture.urls).sort()).toEqual(['replies', 'topics', lane].sort());
+        expect(recovery.isCurrent()).toBe(false);
+      } finally {
+        fresh.resolve(summary(2));
+      }
+    }
+  );
+
   it.each(['verification', 'offline'] as const)('preserves %s during the required UID read', async (failure) => {
     let blocked = true;
     const fixture = setup('linuxdo', false, (url) => {

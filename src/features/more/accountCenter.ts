@@ -31,6 +31,8 @@ export function primaryActionFor(
   if (view.status === 'verifying' || view.isVerifying) return { primaryCommand: null, primaryLabel: '核对中' };
   if (view.restoreFailed) return { primaryCommand: { type: 'check-site', site }, primaryLabel: '重试读取' };
   if (view.logoutPending) return { primaryCommand: { type: 'check-site', site }, primaryLabel: '核对退出结果' };
+  if (view.handoffPending === 'choice')
+    return { primaryCommand: { type: 'open-login', site }, primaryLabel: '确认账号' };
   if (view.status === 'verification-required') {
     return {
       primaryCommand: site === 'linuxdo' ? { type: 'open-linuxdo-verification' } : { type: 'verify-site', site },

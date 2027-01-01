@@ -1300,6 +1300,29 @@ describe('LDC website authorization', () => {
     expect(view.queryByTestId('login-webview')).toBeNull();
   });
 
+  it('discards delayed LDC completion during approval but still accepts a close from this opening', async () => {
+    const { view, runtime, fetcher } = await renderSignedInCredit();
+    cookieBarrier.mockRejectedValueOnce(new Error('controlled Credit preparation failure'));
+    await openCredit(runtime);
+    await view.findByText('LDC 页面准备失败，请刷新重试。');
+    const previous = capturePress(view.getByLabelText('完成并刷新'));
+    const close = capturePress(view.getByLabelText('关闭'));
+    await pressLabels(view, '刷新页面');
+    const complete = capturePress(view.getByLabelText('完成并刷新'));
+    await fireEvent(loginPage(view), 'mainFrameLoadStart', {
+      nativeEvent: { url: 'https://connect.linux.do/oauth2/approve/example' }
+    });
+    expect(view.getByLabelText('完成并刷新')).toBeDisabled();
+    for (const tap of [previous, complete]) {
+      await act(async () => tap());
+      expect(view.getByText('连接 LDC')).toBeTruthy();
+      expect(fetcher).not.toHaveBeenCalled();
+    }
+    await act(async () => close());
+    expect(view.queryByText('连接 LDC')).toBeNull();
+    expect(fetcher).toHaveBeenCalledTimes(1);
+  });
+
   it('respects the proxy barrier and keeps website failures local to the LDC page', async () => {
     const { view, runtime, rerender, fetcher } = await renderSignedInCredit();
     const barrier = cookieBarrier;
@@ -3711,7 +3734,10 @@ it('ends the login wait but keeps later writes behind a stalled marker until its
     expect(view.getByText(/登录交接记录仍在保存/)).toBeTruthy();
     expect(view.queryByTestId('custom-login-account-input')).toBeNull();
     expect(canReadNotifications(runtime(), 'nodeseek', '42')).toBe(false);
-    const same = saveAccountSessionSnapshot(testAccountSnapshot('nodeseek', 'none'), () => true);
+    const same = saveAccountSessionSnapshot(testAccountSnapshot('nodeseek', 'none'), {
+      isCurrent: () => true,
+      completeHandoff: true
+    });
     await saveAccountSessionSnapshot(testAccountSnapshot('yaohuo', 'none'));
     expect(write.mock.calls.map(([key]) => key)).toEqual(['account-session.v1.nodeseek', 'account-session.v1.yaohuo']);
     await actResolveAndWait(marker, () => same);
@@ -4513,7 +4539,7 @@ it.each(['complete', 'reopened', 'background', 'batched background'] as const)(
     try {
       await open();
       expect(view.getByTestId('unified-login-site-webview')).toBeTruthy();
-      const check = runtime().hosts.element.props.customLogin!.onSiteLoginWebViewCheckLogin;
+      const check = capturePress(view.getByTestId('site-login-webview-check-button'));
       await actAndWait(() => Promise.all([check(), check()]));
       await waitForState(() => expect(fetcher).toHaveBeenCalledTimes(1));
       if (exit === 'reopened') {
@@ -6367,6 +6393,13 @@ it.each(['open-login', 'open-login-with-fill', 'open-linuxdo-verification'] as c
         expect(view.queryByTestId('login-webview')).toBeNull();
         expect(canReadNotifications(runtime(), 'linuxdo', 'alice')).toBe(false);
         await pressLabels(view, '关闭');
+        await advanceAccountTime(350);
+        expect(runtime().hosts.linuxDoVerificationVisible).toBe(false);
+        expect(canReadNotifications(runtime(), 'linuxdo', 'alice')).toBe(false);
+        await actAndWait(() => runtime().center.handleAccountCenterCommand(command));
+        await enterUnifiedSiteLoginWebView(view);
+        await pressTexts(view, '检测登录');
+        await fireEvent.press(await view.findByTestId('confirm-ambiguous-account-button'));
       }
       await waitFor(() => expect(canReadNotifications(runtime(), 'linuxdo', 'alice')).toBe(true));
       expect(runtime().hosts.linuxDoVerificationVisible).toBe(false);

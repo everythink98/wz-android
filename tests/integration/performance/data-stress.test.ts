@@ -132,11 +132,9 @@ describe('production data stress (host SQLite timings, not Android frame or brid
       await store.importReaderDataBackup(JSON.stringify(data));
       const before = await store.exportReaderDataBackup();
       for (const collection of ['history', 'favorites', 'followedUsers'] as const) {
-        const records = Object.entries(data[collection]).map(([key, record]) => {
-          if ('topic' in record) return record;
-          const storageKey = record.user.source === 'linuxdo' ? 'linuxdo:' + record.user.username : key;
-          return { ...record, storageKey };
-        });
+        const records = Object.entries(data[collection]).map(([storageKey, record]) =>
+          'topic' in record ? record : { ...record, storageKey }
+        );
         if (count >= 100) {
           const sites = records.map((record) => ('topic' in record ? record.topic.source : record.user.source));
           expect(new Set(sites)).toEqual(new Set(sourceValues));

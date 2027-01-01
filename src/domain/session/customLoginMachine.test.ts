@@ -40,7 +40,12 @@ function completeInlineCaptcha(form: CustomLoginState) {
 
 function submitLoginForm(site: CustomLoginSite, ids: { sessionId: string; attemptId: string }) {
   const form = preparedAccountForm(ids.sessionId, anonymousBaseline(site));
-  const submit = { type: 'submit-form' as const, ...ids, enteredAccount: 'alice' };
+  const submit = {
+    type: 'submit-form' as const,
+    sessionId: ids.sessionId,
+    nextAttemptId: ids.attemptId,
+    enteredAccount: 'alice'
+  };
   if (site !== 'linuxdo') return reduceCustomLoginState(completeInlineCaptcha(form), submit);
   const popup = reduceCustomLoginState(form, submit);
   return reduceCustomLoginState(popup, {
@@ -307,7 +312,7 @@ describe('customLoginMachine explicit transitions & guards', () => {
       baseline: createUnknownAuthBaseline('linuxdo')
     });
     const ready = { type: 'prepare-ready' as const, sessionId };
-    const open = { type: 'open-site-login-webview' as const, sessionId, attemptId: 'web' };
+    const open = { type: 'open-site-login-webview' as const, sessionId, nextAttemptId: 'web' };
     expect(reduceCustomLoginState(initial, open)).toBe(initial);
     const failed = reduceCustomLoginState(initial, { type: 'prepare-failed', sessionId, message: '交接未完成' });
     expect(failed).toMatchObject({ phase: 'preparing', preparationError: '交接未完成' });
@@ -366,7 +371,11 @@ describe('customLoginMachine explicit transitions & guards', () => {
     expect(coldState.notice?.message).toContain('@bob');
 
     const approval = { sessionId: 'cold-1', attemptId: 'approval-check' };
-    coldState = reduceCustomLoginState(coldState, { type: 'confirm-ambiguous-account', ...approval });
+    coldState = reduceCustomLoginState(coldState, {
+      type: 'confirm-ambiguous-account',
+      sessionId: approval.sessionId,
+      nextAttemptId: approval.attemptId
+    });
     expect(coldState.phase).toBe('verifying');
     const verifyApprovedAccount = { type: 'verify-resolved' as const, ...approval };
     const carol = makeUser('linuxdo', '3', 'carol');
@@ -389,12 +398,12 @@ describe('customLoginMachine explicit transitions & guards', () => {
     const enteredAccount = 'reader@example.org';
     const initial = preparedAccountForm(sessionId, anonymousBaseline('nodeseek'));
     const email = reduceCustomLoginState(initial, { type: 'open-email-login', sessionId, enteredAccount, now: 500 });
-    const send = { type: 'submit-email', action: 'email-send', sessionId, attemptId: 'first', now: 1000 } as const;
+    const send = { type: 'submit-email', action: 'email-send', sessionId, nextAttemptId: 'first', now: 1000 } as const;
     const sent = reduceCustomLoginState(completeInlineCaptcha(email), send);
     const delivered = reduceCustomLoginState(sent, {
       type: 'stage2-email-delivery',
       sessionId,
-      attemptId: send.attemptId,
+      attemptId: send.nextAttemptId,
       delivery: 'sent',
       now: 2000
     });
@@ -402,7 +411,7 @@ describe('customLoginMachine explicit transitions & guards', () => {
     const submitted = reduceCustomLoginState(completeInlineCaptcha(password), {
       type: 'submit-form',
       sessionId,
-      attemptId: 'password',
+      nextAttemptId: 'password',
       enteredAccount
     });
     const redirected = reduceCustomLoginState(submitted, {
@@ -413,7 +422,7 @@ describe('customLoginMachine explicit transitions & guards', () => {
     });
     expect(redirected.phase).toBe('email_form');
     const ready = completeInlineCaptcha(redirected);
-    const retry = { ...send, attemptId: 'second' };
+    const retry = { ...send, nextAttemptId: 'second' };
     expect(reduceCustomLoginState(ready, { ...retry, now: 61_999 })).toBe(ready);
     expect(reduceCustomLoginState(ready, { ...retry, now: 62_000 })).toMatchObject({
       phase: 'clean_submit_stage2',
@@ -435,7 +444,8 @@ describe('customLoginMachine explicit transitions & guards', () => {
     const login = { sessionId, attemptId: 'code' };
     const entering = reduceCustomLoginState(edited, {
       type: 'submit-email',
-      ...login,
+      sessionId,
+      nextAttemptId: login.attemptId,
       action: 'email-login',
       now: 1000
     });
@@ -465,7 +475,7 @@ describe('customLoginMachine explicit transitions & guards', () => {
     expect(ld2fa.phase).toBe('two_factor');
     ld2fa = reduceCustomLoginState(ld2fa, { type: 'select-two-factor-method', sessionId: 'ld-2', method: 2 });
     if (ld2fa.phase === 'two_factor') expect(ld2fa.selectedMethod).toBe(2);
-    ld2fa = reduceCustomLoginState(ld2fa, { type: 'submit-two-factor', sessionId: 'ld-2', attemptId: 'ld-att-2' });
+    ld2fa = reduceCustomLoginState(ld2fa, { type: 'submit-two-factor', sessionId: 'ld-2', nextAttemptId: 'ld-att-2' });
     expect(ld2fa.phase).toBe('clean_submit_stage2');
     if (ld2fa.phase === 'clean_submit_stage2') {
       expect(ld2fa.submitKind).toBe('two-factor');
@@ -489,7 +499,7 @@ describe('customLoginMachine explicit transitions & guards', () => {
     otp = reduceCustomLoginState(otp, {
       type: 'start-browser-otp',
       sessionId: 'otp-2',
-      attemptId: 'w-1',
+      nextAttemptId: 'w-1',
       proxyEnabled: false
     });
     const first = { sessionId: 'otp-2', attemptId: 'w-1' };
@@ -508,7 +518,8 @@ describe('customLoginMachine explicit transitions & guards', () => {
     expect(reduceCustomLoginState(otp, { ...claimed, ...first })).toBe(otp);
     expect(reduceCustomLoginState(otp, { ...claimed, ...second }).phase).toBe('browser_otp_prepare');
     expect(
-      reduceCustomLoginState(otp, { type: 'browser-otp-switch-github', sessionId: 'otp-2', attemptId: 'gh-2' }).phase
+      reduceCustomLoginState(otp, { type: 'browser-otp-switch-github', sessionId: 'otp-2', nextAttemptId: 'gh-2' })
+        .phase
     ).toBe('github_oauth');
     expect(reduceCustomLoginState(otp, { type: 'browser-otp-cancel-wait', sessionId: 'otp-2' }).phase).toBe(
       'custom_form'

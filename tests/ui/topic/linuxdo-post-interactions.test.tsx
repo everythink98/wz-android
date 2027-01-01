@@ -189,6 +189,7 @@ function Harness({
         ensureWritableSession ?? (async (source) => ({ source, identityKey: `${source}:7`, sessionEpoch: 0 })),
       isWritableSessionTicketCurrent: () => true,
       fetcher,
+      getReadRouteSignal: async () => new AbortController().signal,
       getNodeSeekUserAgent: () => 'safe-agent',
       notify: noop,
       onSessionExpired: noop,

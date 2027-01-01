@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ComponentRef, type Ref } from 'react';
+import { useEffect, useRef, type ComponentRef, type Ref } from 'react';
 import { Text, View } from 'react-native';
 import type { ForumNotification, NotificationDetail } from '@/domain/notifications/models';
 import type { DiscourseEmojiUrlMap } from '@/domain/forum/discourseReactions';
@@ -10,12 +10,8 @@ import { ComposerBottomSheet } from '@/ui/sheets/ComposerBottomSheet';
 import type { ComposerDismissal } from '@/ui/sheets/composerDismissal';
 import { type ComposerCloseRequest, useComposerDismissal } from '@/ui/sheets/useComposerDismissal';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
-import { StructuredReplyComposer, type StructuredReplyComposerHandle } from '@/ui/composer/StructuredReplyComposer';
-import type {
-  ComposerPresentation,
-  ComposerSnapshot,
-  ComposerSubmissionSettlement
-} from '@/domain/forum/structuredComposer';
+import { StructuredReplyComposer } from '@/ui/composer/StructuredReplyComposer';
+import type { ComposerSnapshot, ComposerSubmissionSettlement } from '@/domain/forum/structuredComposer';
 import type { LinuxDoComposerServices } from '@/ui/composer/useComposerHostActionBridge';
 import type { UploadProgressEvent } from '@/platform/network/request';
 import { createMessageReplyComposerSheetStyles } from './styles';
@@ -145,19 +141,14 @@ export function MessageReplyComposerSheet({
 }) {
   const { styles, theme } = useReaderThemeStyles(createMessageReplyComposerSheetStyles);
   const structured = format === 'markdown' && (source === 'linuxdo' || source === 'nodeseek');
-  const structuredRef = useRef<StructuredReplyComposerHandle>(null);
   const openingKey = JSON.stringify([source, conversationId, format]);
   const {
-    close,
-    backDuringClose,
-    closing,
-    error: closeError,
-    closeWithConfirmedDraft,
-    onPendingBodyChange
+    sheet,
+    editor,
+    error: closeError
   } = useComposerDismissal({
     owner: dismissal,
     document: openingKey,
-    editor: structuredRef,
     visible,
     routeActive,
     closeRequestRef,
@@ -165,32 +156,25 @@ export function MessageReplyComposerSheet({
     onClose,
     onBackAfterClose
   });
-  const [presentation, setPresentation] = useState<ComposerPresentation>('sheet');
+  const close = sheet.onOpenChange;
   useEffect(() => {
     if (!routeActive && visible) close();
   }, [close, openingKey, routeActive, visible]);
-  const handleClose = () => close();
   return (
     <ComposerBottomSheet
-      active={routeActive}
+      {...sheet}
       backgroundStyle={styles.background}
       containerStyle={styles.container}
       contentStyle={styles.content}
       dark={theme.dark}
-      dismissing={closing}
       fixedContent={structured}
-      presentation={presentation}
-      visible={visible}
-      onBackDuringClose={onBackAfterClose ? backDuringClose : undefined}
-      onOpenChange={handleClose}
-      onPresentationChange={setPresentation}
     >
       {(focusSignal, awaitKeyboardSettled) =>
         structured ? (
           <StructuredReplyComposer
             {...structuredProps}
             key={editorEpoch}
-            ref={structuredRef}
+            {...editor}
             actionBusy={busy}
             mediaBusy={uploadingImage}
             closeLabel="取消"
@@ -200,17 +184,11 @@ export function MessageReplyComposerSheet({
             focusSignal={focusSignal}
             intent={{ kind: 'private-message', site: source, conversationId }}
             pendingNodeSeekPolls={[]}
-            presentation={presentation}
             status={status}
             uploadProgress={uploadProgress}
             onCancelUpload={onCancelUpload}
             submitLabel="发送回复"
             title="回复私信"
-            visible={visible && routeActive && !closing}
-            onOpenChange={handleClose}
-            onCloseWithConfirmedDraft={closeWithConfirmedDraft}
-            onPendingBodyChange={onPendingBodyChange}
-            onPresentationChange={setPresentation}
             onSnapshot={(snapshot) => onChangeContent(snapshot.markdown)}
             onSubmit={onSubmit}
             onMediaInserted={onReplyImageInserted}
@@ -227,7 +205,7 @@ export function MessageReplyComposerSheet({
             focusSignal={focusSignal}
             status={status}
             onChangeContent={onChangeContent}
-            onClose={handleClose}
+            onClose={close}
             onSubmit={() => onSubmit()}
           />
         ) : source === 'yaohuo' && format === 'plain-text' ? (
@@ -247,7 +225,7 @@ export function MessageReplyComposerSheet({
             onContentChange={onChangeContent}
             onDismissPendingImage={onDismissPendingImage}
             onInsertPendingImage={onInsertPendingImage}
-            onClose={handleClose}
+            onClose={close}
             onSubmit={() => onSubmit()}
             onUploadImage={onUploadImage}
             awaitKeyboardSettled={awaitKeyboardSettled}

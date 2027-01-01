@@ -23,7 +23,7 @@ import { act, waitFor } from '@testing-library/react-native';
 import { waitForState, actStart, actAndWait } from '../../helpers/actAndWait';
 import type { RequestReadVerification } from '@/forum/readRecovery';
 import { LinuxDoCloudflareError } from '@/platform/network/cloudflareChallenge';
-import type { RepliesResponse, Reply, TopicLocationTarget, TopicDetail } from '@/domain/forum/models';
+import type { RepliesResponse, Reply, TopicDetail } from '@/domain/forum/models';
 import { prepareReplyContent, requirePreparedForumContent } from '@/domain/forum/topicContentSplit';
 import { getNodeSeekReplies } from '@/sources/nodeseek/reader';
 import { getTopic as readTopic } from '@/sources/readGateway';
@@ -297,14 +297,8 @@ describe('topic reply refresh', () => {
         return new Response(`<script>window.payload="${payload}"</script>`);
       });
       const getReplies = jest.fn<TestGetReplies>((request) => getNodeSeekReplies(request.id, { ...request, fetcher }));
-      let location: TopicLocationTarget | undefined;
-      const onReplyLocationResolved = jest.fn((target: TopicLocationTarget) => {
-        location = target;
-      });
       const hook = await renderTopicController({
         topic,
-        getLocation: () => location,
-        onReplyLocationResolved,
         readGateway: { getReplies, getTopic }
       });
       await waitForTopicDetail(hook, detail);
@@ -315,6 +309,7 @@ describe('topic reply refresh', () => {
       requestedPages.length = 0;
       getReplies.mockClear();
       getTopic.mockClear();
+      const interact = jest.spyOn(hook.result.current.session.commands.position, 'interact');
       await expectChangeRefresh(
         hook,
         {
@@ -324,14 +319,14 @@ describe('topic reply refresh', () => {
         },
         'completed'
       );
-      await hook.rerender(undefined);
       expect(requestedPages).toEqual([4]);
       expect(getTopic).not.toHaveBeenCalled();
-      expect(onReplyLocationResolved).toHaveBeenCalledTimes(1);
-      expect(onReplyLocationResolved).toHaveBeenCalledWith({
+      expect(interact).not.toHaveBeenCalled();
+      expect(hook.result.current.controller.readingEntry.location).toEqual({
         kind: 'reply',
         target: { commentId: 132, floor: 32, pageHint: 4 }
       });
+      await act(() => hook.result.current.controller.readingEntry.onViewportConfirmed());
       expect(hook.result.current.controller.topicReplies.map((r) => r.floor)).toEqual(
         order === 'oldest' ? [31, 32, 33] : [33, 32, 31]
       );
@@ -362,7 +357,7 @@ describe('topic reply refresh', () => {
         });
       }
       expect(requestedPages).toEqual([4, 3, 2, 1]);
-      expect(onReplyLocationResolved).toHaveBeenCalledTimes(1);
+      expect(hook.result.current.controller.readingEntry.location).toBeUndefined();
       expect(
         order === 'oldest'
           ? hook.result.current.controller.replyPreviousCursor
@@ -511,7 +506,7 @@ describe('topic reply refresh', () => {
       .mockResolvedValueOnce(lastReplyPage([firstReply], 1));
     const hook = await renderTopicController({ readGateway: { getTopic, getReplies } });
     await waitForReplies(hook, [firstReply]);
-    await actAndWait(() => hook.result.current.controller.requestReplyLocation({ floor: 80 }));
+    await actAndWait(() => hook.result.current.controller.requestLocation({ kind: 'reply', target: { floor: 80 } }));
     await waitForReplies(hook, [target]);
     await expectChangeRefresh(
       hook,
@@ -572,7 +567,9 @@ describe('topic reply refresh', () => {
     await act(async () => hook.result.current.session.commands.view.changeReplyOrder('newest'));
     await waitForFloors(hook, [20]);
     await actAndWait(() =>
-      expect(hook.result.current.controller.requestReplyLocation({ floor: 50 })).resolves.toBe('window-ready')
+      expect(hook.result.current.controller.requestLocation({ kind: 'reply', target: { floor: 50 } })).resolves.toBe(
+        'window-ready'
+      )
     );
     await actAndWait(() => expect(hook.result.current.controller.refreshFromMenu('topic')).resolves.toBe('failed'));
     expect(notify.mock.calls).toEqual([['正文已刷新，评论未更新']]);

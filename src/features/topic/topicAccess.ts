@@ -19,13 +19,11 @@ export interface TopicAccess {
   notify: (message: string) => void;
   onRetryIdentityStatus: (source: SessionSource) => Promise<unknown> | unknown;
   onOpenTopic: (topic: Topic) => void;
-  onReplyLocationResolved: (location: TopicLocationTarget) => void;
   readerData: Pick<ReaderView, 'favorites'>;
   requestReadVerification: RequestReadVerification;
   showYaohuoLogin: (message?: string) => void;
   readGateway: TopicReadGateway;
   location?: TopicLocationTarget;
-  locationRequestId?: number;
   topicSession: TopicSessionController;
   entryPrefetch?: TopicEntryPrefetch;
   routeKey?: string;

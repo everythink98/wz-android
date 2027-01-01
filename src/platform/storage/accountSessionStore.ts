@@ -30,7 +30,7 @@ export type PendingLinuxDoOtpAuth = {
 type StoredAccountIdentity = Pick<UserIdentity, 'avatar' | 'displayName' | 'id' | 'source' | 'url' | 'username'>;
 type StoredAccountSessionV1 = (
   { version: 1; state: 'authenticated'; identity: StoredAccountIdentity } | { version: 1; state: 'anonymous' }
-) & { handoffPending?: true; logoutPending?: true };
+) & { handoffPending?: true; choiceRequired?: true; logoutPending?: true };
 
 export class AccountSessionWritePendingError extends Error {
   constructor() {
@@ -112,7 +112,10 @@ function snapshotFromStored(value: unknown, site: SessionSite): AccountSessionSn
   if (!value || typeof value !== 'object') return null;
   const stored = value as Partial<StoredAccountSessionV1>;
   if (stored.version !== 1) return null;
-  const pending = stored.handoffPending === true ? { handoffPending: true as const } : {};
+  const pending =
+    stored.handoffPending === true
+      ? { handoffPending: stored.choiceRequired === true ? ('choice' as const) : (true as const) }
+      : {};
   if (stored.state === 'anonymous') {
     return {
       site,
@@ -140,19 +143,17 @@ function snapshotFromStored(value: unknown, site: SessionSite): AccountSessionSn
     : null;
 }
 
-function recordFromSnapshot(snapshot: AccountSessionSnapshot): StoredAccountSessionV1 | null {
-  if (snapshot.status === 'logged-in' && snapshot.identityTrust === 'confirmed') {
-    const identity = cleanIdentity(snapshot.currentUser, snapshot.site);
-    return identity
-      ? {
-          version: 1,
-          state: 'authenticated',
-          identity,
-          ...(snapshot.logoutPending ? { logoutPending: true as const } : {})
-        }
-      : null;
-  }
-  return snapshot.identityTrust === 'none' ? { version: 1, state: 'anonymous' } : null;
+function storedSession(identity?: StoredAccountIdentity, logoutPending?: true): StoredAccountSessionV1 {
+  return identity
+    ? { version: 1, state: 'authenticated', identity, logoutPending }
+    : { version: 1, state: 'anonymous' };
+}
+
+function recordFromSnapshot(snapshot: AccountSessionSnapshot) {
+  if (snapshot.identityTrust === 'none') return storedSession();
+  if (snapshot.status !== 'logged-in' || snapshot.identityTrust !== 'confirmed') return;
+  const identity = cleanIdentity(snapshot.currentUser, snapshot.site);
+  if (identity) return storedSession(identity, snapshot.logoutPending);
 }
 
 export function loadAccountSessionSnapshot(site: SessionSite) {
@@ -166,7 +167,7 @@ export function loadAccountSessionSnapshot(site: SessionSite) {
       finishDiagnosticTrace(trace, raw && !snapshot ? 'partial' : 'success', {
         source: site,
         state: snapshot ? 'restored' : raw ? 'invalid' : 'missing',
-        isRecovery: snapshot?.handoffPending === true,
+        isRecovery: !!snapshot?.handoffPending,
         ...(raw && !snapshot ? { reason: 'invalid_response' } : {})
       });
       return snapshot;
@@ -191,21 +192,14 @@ function priorSession(raw: string | null, site: SessionSite) {
   }
 }
 
-export function markAccountSessionHandoffPending(site: SessionSite) {
+export function markAccountSessionHandoffPending(site: SessionSite, requirement?: 'choice') {
   return runAccountSession(site, async (read, save) => {
     const trace = beginDiagnosticTrace('session', 'save', { source: site, store: 'account-session', isRecovery: true });
     try {
       const snapshot = priorSession(await read('before-write'), site);
-      const identity = cleanIdentity(snapshot?.currentUser, site);
-      const record: StoredAccountSessionV1 = identity
-        ? {
-            version: 1,
-            state: 'authenticated',
-            identity,
-            handoffPending: true,
-            ...(snapshot?.logoutPending ? { logoutPending: true } : {})
-          }
-        : { version: 1, state: 'anonymous', handoffPending: true };
+      const record = storedSession(snapshot?.currentUser, snapshot?.logoutPending);
+      record.handoffPending = true;
+      if (requirement === 'choice' || snapshot?.handoffPending === 'choice') record.choiceRequired = true;
       await save(record);
       finishDiagnosticTrace(trace, 'success', { source: site, state: 'persisted', isRecovery: true });
     } catch (error) {
@@ -217,8 +211,7 @@ export function markAccountSessionHandoffPending(site: SessionSite) {
 
 export function saveAccountSessionSnapshot(
   snapshot: AccountSessionSnapshot,
-  completeHandoff?: () => boolean,
-  canPersist?: () => boolean
+  owner?: { isCurrent: () => boolean; completeHandoff?: true }
 ) {
   return runAccountSession(snapshot.site, async (read, save) => {
     const trace = beginDiagnosticTrace('session', 'save', { source: snapshot.site, store: 'account-session' });
@@ -230,12 +223,12 @@ export function saveAccountSessionSnapshot(
     try {
       markDiagnosticStage(trace, 'persist', { state: 'started' });
       // Ordinary account saves cannot complete a handoff owned by a still-open page.
-      if (
-        !completeHandoff &&
-        (snapshot.handoffPending || priorSession(await read('before-write'), snapshot.site)?.handoffPending)
-      )
-        record.handoffPending = true;
-      if (canPersist?.() === false || completeHandoff?.() === false) {
+      if (!owner?.completeHandoff) {
+        const pending = snapshot.handoffPending ? snapshot : priorSession(await read('before-write'), snapshot.site);
+        if (pending?.handoffPending) record.handoffPending = true;
+        if (pending?.handoffPending === 'choice' && record.state === 'authenticated') record.choiceRequired = true;
+      }
+      if (owner && !owner.isCurrent()) {
         finishDiagnosticTrace(trace, 'stale', { source: snapshot.site, reason: 'superseded' });
         return false;
       }

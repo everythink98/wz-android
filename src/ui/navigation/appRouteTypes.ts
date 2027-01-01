@@ -24,7 +24,7 @@ export type RootStackParamList = {
   Library: { initialTab?: LibraryTab } | undefined;
   NotificationDetail: { notification: ForumNotification; identityKey: string };
   NotificationSettings: undefined;
-  Topic: { topic: Topic; location?: TopicLocationTarget; locationRequestId?: number };
+  Topic: { topic: Topic; location?: TopicLocationTarget };
   TopicComposer: TopicComposerIntent;
   ReadingSettings: undefined;
   NetworkSettings: { page: 'proxies'; intent: 'manage' | 'enable' } | { page: 'log' } | undefined;

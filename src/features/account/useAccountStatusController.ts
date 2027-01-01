@@ -39,7 +39,7 @@ import { retainForumWriteReceipts } from '@/forum/forumWrites';
 import { removeUnconfirmedForumSourceQueries, resetForumSourceQueries } from './sessionQueryOwnership';
 import { nodeSeekLoginCookies } from './accountSessionSnapshot';
 
-type Result = AccountReconcileResult & { persisted?: boolean };
+type Result = AccountReconcileResult & { persisted?: boolean; loginAccepted?: boolean };
 type Activity = 'logout' | 'handoff' | 'restore-failed' | 'restore-retrying' | undefined;
 type Inputs = {
   appActive?: boolean;
@@ -69,6 +69,7 @@ type ProbeOptions = {
   surfaceGeneration?: number;
   parentTraceId?: string;
   beforeProbe?(): Promise<void>;
+  decideLogin?(result: AccountReconcileResult): 'accept' | 'choose' | 'retry';
   clearPendingLogout?(owns: () => boolean): Promise<boolean>;
   prepareReadRecheck?(): { ready: Promise<void>; release(): Promise<void> };
 };
@@ -115,6 +116,7 @@ function canJoin(source: Site, active: ProbeOptions, next: ProbeOptions) {
   return (
     (next.surfaceGeneration === undefined || active.surfaceGeneration === next.surfaceGeneration) &&
     active.signal === next.signal &&
+    active.decideLogin === next.decideLogin &&
     active.previousLinuxDoAccount === next.previousLinuxDoAccount &&
     !!active.beforeProbe === !!next.beforeProbe &&
     !!active.clearPendingLogout === !!next.clearPendingLogout &&
@@ -225,7 +227,7 @@ function createAccountOwner(client: QueryClient) {
     const owns = terminal ? replace(source, { phase: 'idle' }) : undefined;
     const saved = publish(accountSessionSnapshotFromEvent(snapshot(source), event), terminal);
     if (owns)
-      void saveAccountSessionSnapshot(saved, undefined, owns).catch(() => {
+      void saveAccountSessionSnapshot(saved, { isCurrent: owns }).catch(() => {
         if (owns() && snapshot(source) === saved) publish({ ...saved, lastError: '本机账号记录保存失败，请重试' });
       });
     return true;
@@ -234,7 +236,7 @@ function createAccountOwner(client: QueryClient) {
     if (!owns()) return false;
     const next: Snapshot = { ...snapshot(source), logoutPending: pending ? true : undefined };
     try {
-      if (!(await saveAccountSessionSnapshot(next, undefined, owns)) || !owns()) return false;
+      if (!(await saveAccountSessionSnapshot(next, { isCurrent: owns })) || !owns()) return false;
     } catch (error) {
       // A timed-out native write can still leave a pending logout on disk.
       if (pending && error instanceof AccountSessionWritePendingError && owns())
@@ -248,7 +250,7 @@ function createAccountOwner(client: QueryClient) {
     const current = snapshot(source);
     publish({
       ...current,
-      handoffPending: error ? true : undefined,
+      handoffPending: error ? (current.handoffPending ?? true) : undefined,
       lastError: error ?? current.lastError,
       isVerifying: false
     });
@@ -314,8 +316,11 @@ function createAccountOwner(client: QueryClient) {
       const changedIdentity = former !== undefined && former !== accountSessionIdentityKey(account);
       if (!anonymous && options.previousLinuxDoAccount && changedIdentity)
         throw new Error('原登录账号已变化，请重新登录');
+      const status = anonymous ? 'anonymous' : changedIdentity ? 'changed' : 'same';
+      const decision = options.decideLogin?.({ status, session: account, partial: observed.failed });
+      if (decision === 'choose') account = { ...account, handoffPending: 'choice' };
       // A late logout marker can still reach disk. Keep private access closed until the check replaces it.
-      const save = (value: Snapshot) => saveAccountSessionSnapshot(value, undefined, owns).catch(() => false);
+      const save = (value: Snapshot) => saveAccountSessionSnapshot(value, { isCurrent: owns }).catch(() => false);
       const settlingLogout = previous.logoutPending && !anonymous;
       if (settlingLogout) {
         if (!(await save(account))) throw new Error('本机退出记录未能更新，请稍后核对账号');
@@ -330,7 +335,8 @@ function createAccountOwner(client: QueryClient) {
       if (!persisted) publish({ ...committed, lastError: '本机账号记录保存失败，请重试' });
       markDiagnosticStage(trace, 'persist', { didPersist: persisted });
       return {
-        status: anonymous ? 'anonymous' : changedIdentity ? 'changed' : 'same',
+        status,
+        loginAccepted: decision === 'accept',
         session: committed,
         partial: observed.failed,
         persisted
@@ -685,6 +691,7 @@ function createAccountOwner(client: QueryClient) {
       return (
         (work.phase === 'interrupted' || work.phase === 'retry-ready') &&
         interruptedSession(snapshot) &&
+        snapshot.handoffPending !== 'choice' &&
         inputs.restoreNetwork !== null &&
         ready(source)
       );
@@ -745,7 +752,8 @@ function useSiteView(snapshot: Snapshot, activity: Activity, localReady: boolean
         restoreFailed: true,
         isVerifying: activity === 'restore-retrying'
       });
-    if (activity === 'handoff') return createAccountSessionViewModel({ ...snapshot, handoffPending: true });
+    if (activity === 'handoff' && !snapshot.handoffPending)
+      return createAccountSessionViewModel({ ...snapshot, handoffPending: true });
     const view = createAccountSessionViewModel(snapshot);
     if (activity === 'logout')
       return {

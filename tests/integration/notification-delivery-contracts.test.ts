@@ -909,6 +909,132 @@ it('keeps the full chat window across a new reply and reordered channel response
   }
 });
 
+function rollingChannel(channel: { head: number; readThrough: number; muted: boolean }) {
+  return chatFetcher((url) => {
+    const { head, readThrough } = channel;
+    if (url.pathname === '/notifications') return forumNotifications();
+    if (url.pathname === '/chat/api/me/channels')
+      return chatDirectory([{ id: 71, ...channel, unread: head - readThrough }]);
+    expect(url.pathname).toBe('/chat/api/channels/71/messages');
+    const end = Number(targetMessageId(url) || head + 1);
+    const start = Math.max(1, end - 30);
+    return chatPage(
+      idsFrom(start, end - start).map((id) => chatMessage(id, 71)),
+      start > 1
+    );
+  });
+}
+
+it.each([1, 31])('keeps unsent history across %i new arrivals between batches (NOTIFY-03)', async (added) => {
+  await seedChatBaseline();
+  const channel = { head: 90, readThrough: 0, muted: false };
+  const fetcher = rollingChannel(channel);
+  expectDelivery(await runChatDelivery(fetcher), 60);
+  expect((await readChatLedger()).backgroundCheck?.outcome).toBe('chat-incomplete');
+  channel.head += added;
+  expectDelivery(await runChatDelivery(fetcher, { flow: 'foreground' }), Math.min(60, 30 + added));
+  expectDelivery(await runChatDelivery(fetcher), Math.max(0, added - 30));
+  expectDelivery(await runChatDelivery(fetcher), 0);
+  const ledger = await readChatLedger();
+  expect(new Set(ledger.deliveredIds)).toEqual(new Set(idsFrom(1, channel.head).map((id) => 'chat-message:' + id)));
+  expect(ledger.chat?.pending).toEqual([]);
+  expect(ledger.backgroundCheck?.outcome).toBe('success');
+});
+
+it('rechecks mute and read progress before retrying rolled-off history after native failure (NOTIFY-03)', async () => {
+  await seedChatBaseline();
+  const channel = { head: 90, readThrough: 0, muted: false };
+  const fetcher = rollingChannel(channel);
+  native.present.mockRejectedValueOnce(new Error('native unavailable'));
+  expectDelivery(await runChatDelivery(fetcher), 0, 1);
+  expect((await readChatLedger()).deliveredIds).toEqual([]);
+  channel.muted = true;
+  channel.head = 121;
+  expectDelivery(await runChatDelivery(fetcher), 0);
+  expect(native.present).toHaveBeenCalledOnce();
+  channel.muted = false;
+  channel.readThrough = 15;
+  for (const count of [60, 46, 0]) expectDelivery(await runChatDelivery(fetcher), count);
+  expect((await readChatLedger()).chat?.pending).toEqual([]);
+});
+
+it('withdraws the staged digest if a concurrent poll settles its message as read (NOTIFY-03)', async () => {
+  await seedChatBaseline();
+  const fetcher = rollingChannel({ head: 1, readThrough: 0, muted: false });
+  native.present.mockImplementationOnce(async (identifier) => {
+    await notificationWorkerStore.record(chatSource, { identityKey: chatIdentity, deliveryGeneration: 0 }, [], {
+      lastSuccessAt: chatTime,
+      chat: {
+        window: { kind: 'complete' },
+        notifications: [],
+        directory: {
+          channels: [
+            { channelId: '71', readThrough: 1, unreadCount: 0, isRead: true, muted: false, threadActivity: false }
+          ],
+          unreadThreads: []
+        },
+        channels: new Map(),
+        tails: new Map(),
+        confirmations: new Map()
+      }
+    });
+    return identifier;
+  });
+  expectDelivery(await runChatDelivery(fetcher), 0);
+  expect(native.dismiss).toHaveBeenCalledWith(native.present.mock.calls[0]![0]);
+  expect((await readChatLedger()).deliveredIds).toEqual(['chat-message:1']);
+  expectDelivery(await runChatDelivery(fetcher), 0);
+  expect(native.present).toHaveBeenCalledOnce();
+});
+
+it.each([true, false])(
+  'keeps a new channel visible beside 200 unresolved thread messages (notice=%s, NOTIFY-03)',
+  async (withNotice) => {
+    const groups = [65, 65, 70].map((count, i) => ({
+      id: i + 1,
+      ids: idsFrom(100 * (i + 1), count),
+      thread: i + 7
+    }));
+    await seedChatBaseline({
+      threads: Object.fromEntries(groups.map(({ id, thread }) => [id + ':' + thread, { phase: 'pending' }]))
+    });
+    const fresh = { id: 4, head: 900, unread: 1 };
+    const notice = { id: 990, notification_type: 29, data: { chat_channel_id: 4, chat_message_id: 900 } };
+    let arrived = false;
+    const fetcher = chatFetcher((url) => {
+      if (url.pathname === '/notifications')
+        return arrived && withNotice ? forumNotifications(notice) : forumNotifications();
+      if (url.pathname === '/chat/api/me/channels') {
+        const channels = groups.map(({ id, ids }) => ({ id, head: ids.at(-1)!, unread: ids.length }));
+        if (arrived) channels.push(fresh);
+        return chatDirectory(
+          channels,
+          Object.fromEntries(groups.map(({ id, thread }) => [id, { [thread]: chatTime }]))
+        );
+      }
+      if (url.pathname.includes('/threads/')) return new Response('{}', { status: 503 });
+      if (url.pathname === '/chat/api/channels/4/messages')
+        return chatPage([chatMessage(900, 4, withNotice ? nextChatTime : chatTime)]);
+      const { id, ids, thread } = groups[Number(url.pathname.split('/')[4]) - 1]!;
+      const end = targetMessageId(url) ? ids.indexOf(Number(targetMessageId(url))) : ids.length;
+      return chatPage(
+        ids.slice(Math.max(0, end - 30), end).map((n) => threadMessage(n, chatTime, thread, id)),
+        end > 30
+      );
+    });
+    expectDelivery(await runChatDelivery(fetcher), 0);
+    expect((await readChatLedger()).chat?.pending).toHaveLength(200);
+    arrived = true;
+    expectDelivery(await runChatDelivery(fetcher, { flow: 'foreground' }), 1);
+    expectDelivery(await runChatDelivery(fetcher), 0);
+    const ledger = await readChatLedger();
+    expect(ledger.chat?.pending).toHaveLength(200);
+    expect(ledger.deliveredIds).toEqual(['chat-message:900']);
+    expect(ledger.backgroundCheck?.outcome).toBe('chat-incomplete');
+    expect(native.present).toHaveBeenCalledOnce();
+  }
+);
+
 it.each([59, 60, 200])(
   'delivers another channel once while %i chat messages remain unresolved (NOTIFY-03)',
   async (size) => {

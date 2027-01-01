@@ -390,6 +390,7 @@ export function useFeedController(options: FeedOptions) {
             plan,
             trace,
             pageReads,
+            acceptAggregate: acceptRefresh,
             getSelectedFeedTopicIds: () =>
               new Set(
                 (saved?.pages ?? []).flatMap((page) =>
@@ -399,11 +400,8 @@ export function useFeedController(options: FeedOptions) {
           }
         );
         validate(response, feedSource, next, firstRead);
-        if (!signal.aborted && refresh.refreshing && current.current.isAtTop?.() === false) {
-          if (refresh.automatic || !preservePosition(response)) {
-            await client.cancelQueries({ queryKey: key, exact: true });
-          }
-        }
+        if (!all && !signal.aborted && !acceptRefresh(response))
+          await client.cancelQueries({ queryKey: key, exact: true });
         if (!signal.aborted) pageReads.finishPage();
         markDiagnosticStage(trace, 'apply', { itemCount: response.items.length });
         finishDiagnosticTrace(trace, Object.keys(response.errors).length ? 'partial' : 'success');
@@ -489,18 +487,18 @@ export function useFeedController(options: FeedOptions) {
   const filter = shouldUseReadingFilter(feedSource) ? readingFilter : 'all';
   const select = useMemo(() => filter !== 'all' && createFeedFilter(items, filter), [filter, items]);
   const membership = () => ('getSnapshot' in topicStateIndex ? topicStateIndex.getSnapshot() : topicStateIndex);
-  const head = shown?.pages[0];
   const shownFeedItems = useSyncExternalStore(
     select && 'subscribe' in topicStateIndex ? topicStateIndex.subscribe : noSubscription,
-    () => (select ? select(refresh.filterIndex(head, membership())) : items)
+    () => (select ? select(membership()) : items)
   );
-  const preservePosition = useLatestCallback((page: Page) => {
-    const anchor = options.visibleAnchor?.(shownFeedItems);
-    if (!anchor || !options.restoreAnchor) return false;
-    const next = createFeedPageProjection()([page], feedSource).items;
-    // A replacement must contain the post. Only the committed list can tell
-    // whether it still passes the filter after the response updates read status.
-    if (!next.some((row) => topicKey(row) === anchor.key)) return false;
+  const acceptRefresh = useLatestCallback((page: FeedResponse) => {
+    if (!refresh.refreshing || options.isAtTop?.() !== false) return true;
+    const anchor = !refresh.automatic && options.restoreAnchor && options.visibleAnchor?.(shownFeedItems);
+    if (!anchor || !createFeedPageProjection()([page], feedSource).items.some((row) => topicKey(row) === anchor.key)) {
+      // A failed read still needs its retry or verification action.
+      validate(page, feedSource);
+      return false;
+    }
     refresh.preserve(anchor);
     return true;
   });
@@ -652,7 +650,7 @@ export function useFeedController(options: FeedOptions) {
 
   const refreshFeed = async (origin: 'pull' | 'foreground' | { retry: Source } = 'pull') => {
     if (!access.isCurrent()) return;
-    const mine = refresh.begin(origin, all && head ? { page: head, reading: membership().reading } : undefined);
+    const mine = refresh.begin(origin);
     let replacement: Page | undefined;
 
     verification.reset(feedScope, verify);

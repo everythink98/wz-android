@@ -61,10 +61,11 @@ describe('topic reading entry', () => {
         active: focused,
         focused,
         session: useTopicReplyView(),
-        input: 'read',
+        input: { scope: 'read' },
         ownsVisit: () => focused,
         detail: firstDetail,
         replies: firstDetail.replies,
+        firstWindowReady: true,
         choose: () => ({ location: { kind: 'reply', target: { floor: 20 } }, waitFor: 'window' }),
         async load(_, recovery) {
           attempts.push(recovery);
@@ -114,7 +115,7 @@ describe('topic reading entry', () => {
         expect(getReplies).toHaveBeenCalledTimes(cached ? 0 : 1);
         if (patch.replyLocationConflict === 'identity') return;
         const target = patch.replyLocationConflict === 'floor' ? { commentId: 110 } : { floor: 10 };
-        await actAndWait(() => hook.result.current.controller.requestReplyLocation(target));
+        await actAndWait(() => hook.result.current.controller.requestLocation({ kind: 'reply', target }));
         expect(hook.result.current.controller.readingEntry.targetReplyKey).toBe('comment:110');
         expect(getReplies).toHaveBeenCalledTimes(cached ? 0 : 1);
       } finally {
@@ -452,23 +453,21 @@ describe('topic reading entry', () => {
     const reading = createAliceReadingRuntime();
     const location = { kind: 'reply', target: { floor: 58 } } as const;
     const getReplies = jest.fn<TestGetReplies>(async () => lastReplyPage([replyAt(58)], 3));
-    let request = 1;
     const hook = await renderTopicController({
       topic,
       location,
-      getLocationRequestId: () => request,
       readGateway: { reading, getTopic: async () => ({ ...firstDetail, ...topic }), getReplies }
     });
     try {
       await waitForReplies(hook, [replyAt(58)]);
       const previous = hook.result.current.controller.readingEntry;
-      request++;
-      await hook.rerender(undefined);
+      await actAndWait(() => hook.result.current.controller.requestLocation(location));
       await act(() => previous.onViewportConfirmed());
       expect(hook.result.current.controller.readingEntry.canShowTopic).toBe(false);
       await act(() => previous.failed());
       expect(hook.result.current.controller.readingEntry.location).toEqual(location);
       await act(() => hook.result.current.controller.readingEntry.onViewportConfirmed());
+      expect(hook.result.current.controller.readingEntry.location).toBeUndefined();
       expect(hook.result.current.controller.readingEntry.canShowTopic).toBe(true);
       expect(getReplies).toHaveBeenCalledTimes(1);
     } finally {
@@ -492,7 +491,7 @@ describe('topic reading entry', () => {
     });
     try {
       await waitForReplies(hook, [replyAt(2)]);
-      const jump = () => hook.result.current.controller.requestReplyLocation({ floor: 58 });
+      const jump = () => hook.result.current.controller.requestLocation({ kind: 'reply', target: { floor: 58 } });
       const first = await actStart(jump);
       await waitForState(() => expect(getReplies).toHaveBeenCalledTimes(1));
       const second = await actStart(jump);
@@ -514,15 +513,13 @@ describe('topic reading entry', () => {
     const reading = createAliceReadingRuntime();
     const requests: ((page: RepliesResponse) => void)[] = [];
     const getReplies = jest.fn<TestGetReplies>(() => new Promise((finish) => requests.push(finish)));
-    let location: TopicLocationTarget | undefined;
     const hook = await renderTopicController({
       topic,
-      getLocation: () => location,
       readGateway: { reading, getTopic: async () => observedReadingWindow(reading), getReplies }
     });
     await waitForState(() => expect(getReplies).toHaveBeenCalledTimes(1));
-    location = { kind: 'reply', target: { floor: 195 } };
-    await act(async () => hook.rerender(undefined));
+    const location = { kind: 'reply', target: { floor: 195 } } as const;
+    const replacement = await actStart(() => hook.result.current.controller.requestLocation(location));
     await waitForState(() => expect(getReplies).toHaveBeenCalledTimes(2));
     const page = (floor: number): RepliesResponse => lastReplyPage([{ ...firstReply, floor }], 10);
     await act(async () => requests[0](page(181)));
@@ -530,7 +527,10 @@ describe('topic reading entry', () => {
     expect(hook.result.current.controller.readingEntry.canShowTopic).toBe(false);
     expect(hook.result.current.controller.readingEntry.canResolveTarget).toBe(false);
     expect(hook.result.current.controller.topicReplies).toEqual([]);
-    await act(async () => requests[1](page(195)));
+    await act(async () => {
+      requests[1](page(195));
+      await expect(replacement.pending).resolves.toBe('window-ready');
+    });
     await waitForState(() => expect(hook.result.current.controller.topicReplies[0]?.floor).toBe(195));
     expect(hook.result.current.controller.readingEntry.canResolveTarget).toBe(true);
     expect(getReplies.mock.calls.map(([request]) => request.position.kind)).toEqual(['target', 'target']);
@@ -702,7 +702,9 @@ describe('topic reading entry', () => {
       await waitFor(() => expect(first.result.current.controller.topicReplies[0]?.floor).toBe(2));
       const key = forumQueryKeys.replies(first.result.current.controller.topicQueryKey, 'oldest', 'authenticated:0');
       await actAndWait(() =>
-        expect(first.result.current.controller.requestReplyLocation({ floor: 58 })).resolves.toBe('window-ready')
+        expect(first.result.current.controller.requestLocation({ kind: 'reply', target: { floor: 58 } })).resolves.toBe(
+          'window-ready'
+        )
       );
       await waitForState(() => expect(first.result.current.controller.topicReplies[0]?.floor).toBe(58));
       expect(getReplies.mock.calls.map(([request]) => request.position)).toEqual([
@@ -1282,16 +1284,14 @@ describe('topic reading entry', () => {
   it.each<TopicLocationTarget>([{ kind: 'opening' }, { kind: 'reply', target: { commentId: 100 } }])(
     'keeps the opening authoritative when a previous reply location finishes late: %j',
     async (opening) => {
-      let location: TopicLocationTarget = { kind: 'reply', target: { floor: 90 } };
       const { resolve: finish, promise } = Promise.withResolvers<RepliesResponse>();
       const getReplies = jest.fn<TestGetReplies>(() => promise);
       const hook = await renderTopicController({
-        getLocation: () => location,
+        location: { kind: 'reply', target: { floor: 90 } },
         readGateway: { getTopic: async () => ({ ...firstDetail, commentId: 100 }), getReplies }
       });
       await waitForState(() => expect(getReplies).toHaveBeenCalledTimes(1));
-      location = opening;
-      await act(async () => hook.rerender(undefined));
+      await actAndWait(() => hook.result.current.controller.requestLocation(opening));
       await act(async () => finish({ ...lastReplyPage([replyAt(90, 900)], 9), completeness: 'complete' }));
       expect(hook.result.current.controller.topicReplies).toEqual([firstReply]);
     }

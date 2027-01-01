@@ -10,16 +10,22 @@ module.exports = function babelConfig(api) {
 };
 
 // Metro includes every re-export from the Lucide root. Resolve aliases from the installed package.
-function directIconImports({ types: t }) {
+function directIconImports({ types: t, parseSync }) {
   const path = require('node:path');
   const manifest = require('node:module').findPackageJSON('lucide-react-native', __filename);
   const entry = path.join(path.dirname(manifest), require(manifest)['react-native']);
   const esm = require('node:fs').readFileSync(entry, 'utf8');
   const icons = new Map();
-  for (const [, names, file] of esm.matchAll(/^export \{ ([\w, ]+) \} from '\.\/icons\/([\w-]+)\.mjs';$/gm)) {
-    const target = 'lucide-react-native/icons/' + file;
-    for (const [, alias] of names.matchAll(/default as (\w+)/g)) icons.set(alias, target);
+  const { program } = parseSync(esm, { configFile: false, babelrc: false, sourceType: 'module' });
+  for (const node of program.body) {
+    if (!t.isExportNamedDeclaration(node)) continue;
+    const file = node.source?.value.match(/^\.\/icons\/([\w-]+)\.mjs$/)?.[1];
+    if (!file) continue;
+    for (const { local, exported } of node.specifiers) {
+      if (local?.name === 'default') icons.set(exported.name, 'lucide-react-native/icons/' + file);
+    }
   }
+  if (!icons.size) throw new Error('Missing lucide-react-native icon exports in ' + entry);
   return {
     visitor: {
       ImportDeclaration(p) {

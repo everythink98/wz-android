@@ -34,6 +34,7 @@ export function SiteLoginWebViewSurface({
   sessionSummary,
   loading,
   checking,
+  checkBlocked,
   error,
   canFill,
   ambiguousUser,
@@ -50,6 +51,7 @@ export function SiteLoginWebViewSurface({
   sessionSummary: string;
   loading: boolean;
   checking: boolean;
+  checkBlocked?: boolean;
   error: string;
   canFill: boolean;
   ambiguousUser?: string;
@@ -124,6 +126,7 @@ export function SiteLoginWebViewSurface({
           primary
           label={ambiguousUser ? `确认使用 @${ambiguousUser}` : checking ? '正在检测…' : '检测登录'}
           loading={checking}
+          disabled={checkBlocked || checking}
           onPress={onCheck}
         />
       }
