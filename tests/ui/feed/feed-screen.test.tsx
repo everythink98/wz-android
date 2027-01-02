@@ -295,6 +295,7 @@ function ControllerFeed({
   active = true,
   availableNetwork,
   accountSurfaceActive = false,
+  nodeSeekSession,
   yaohuoSession = createTestSiteSessionViewModel('yaohuo'),
   checkRestoredAccount = () => undefined,
   catalogCategories = categories,
@@ -307,6 +308,7 @@ function ControllerFeed({
   active?: boolean;
   availableNetwork?: string | null;
   accountSurfaceActive?: boolean;
+  nodeSeekSession?: FeedRouteRuntimeValue['account']['sessions']['nodeseek'];
   yaohuoSession?: FeedRouteRuntimeValue['account']['sessions']['yaohuo'];
   checkRestoredAccount?: FeedRouteRuntimeValue['account']['checkRestoredAccount'];
   catalogCategories?: Category[];
@@ -332,7 +334,7 @@ function ControllerFeed({
     topicStateIndex: index ?? cards,
     account: {
       accountSurfaceActive,
-      sessions: { yaohuo: yaohuoSession },
+      sessions: { yaohuo: yaohuoSession, nodeseek: nodeSeekSession },
       checkRestoredAccount,
       readGateway: gateway,
       requestReadVerification,
@@ -794,6 +796,90 @@ describe('feed initial content readiness', () => {
       }
     }
   );
+
+  it.each([true, false])('rechecks an unconfirmed account on home retry (partial list: %s)', async (partial) => {
+    const enabledSources: Source[] = partial ? ['nodeseek', 'v2ex'] : ['nodeseek'];
+    const account = createLoggedInSession('nodeseek');
+    const unconfirmed = createTestSiteSessionViewModel('nodeseek', {
+      ...account,
+      identityTrust: 'unknown',
+      hasConfirmedAccount: false,
+      lastError: '核对失败'
+    });
+    const checkRestoredAccount = jest
+      .fn<FeedRouteRuntimeValue['account']['checkRestoredAccount']>()
+      .mockResolvedValueOnce({
+        status: 'unknown',
+        error: '暂时无法核对',
+        errorInfo: { kind: 'permission-denied', message: '暂时无法核对', retryable: false }
+      })
+      .mockResolvedValueOnce({ status: 'same', session: account });
+    const guest = jest.fn(() => htmlResponse('<title>Just a moment...</title>', { status: 403 }));
+    const other = jest.fn(() =>
+      htmlResponse('<div class="cell item"><a class="topic-link" href="/t/1">仍可阅读</a></div>')
+    );
+    const screen = (confirmed: boolean) =>
+      controllerFeed({
+        enabledSources,
+        checkRestoredAccount,
+        nodeSeekSession: confirmed ? createTestSiteSessionViewModel('nodeseek', account) : unconfirmed,
+        gateway: createTestFeedGateway(
+          async (url) => {
+            if (url.includes('v2ex.com')) return other();
+            if (!confirmed) return guest();
+            return htmlResponse(
+              '<li class="post-list-item"><div class="post-title"><a href="/post-711-1">已核对的首页</a></div></li>'
+            );
+          },
+          { enabledSources, authenticated: true, identityTrust: confirmed ? 'confirmed' : 'unknown' }
+        )
+      });
+    const view = await render(screen(false));
+    const retry = () => view.findByRole('button', { name: partial ? '重试 NodeSeek' : '重试' });
+    const button = await retry();
+    expect(checkRestoredAccount).not.toHaveBeenCalled();
+    if (partial) {
+      await act(async () => view.getByLabelText('列表，支持下拉刷新').props.refreshControl.props.onRefresh());
+      await waitFor(() => expect(other).toHaveBeenCalledTimes(2));
+      expect(checkRestoredAccount).not.toHaveBeenCalled();
+    }
+    const before = guest.mock.calls.length;
+    await fireEvent.press(partial ? await retry() : button);
+    expect(checkRestoredAccount.mock.calls).toEqual([['nodeseek', 'retry']]);
+    if (partial) expect(view.getByText('仍可阅读')).toBeTruthy();
+    await fireEvent.press(await retry());
+    expect(checkRestoredAccount).toHaveBeenCalledTimes(2);
+    expect(guest).toHaveBeenCalledTimes(before);
+    await view.rerender(screen(true));
+    await view.findByText('已核对的首页');
+    if (partial) expect(other).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps guest retries public even when the failed response was a verification page', async () => {
+    const enabledSources: Source[] = ['nodeseek'];
+    const checkRestoredAccount = jest.fn<FeedRouteRuntimeValue['account']['checkRestoredAccount']>();
+    let ready = false;
+    const gateway = createTestFeedGateway(
+      async () =>
+        ready
+          ? htmlResponse(
+              '<li class="post-list-item"><div class="post-title"><a href="/post-712-1">游客帖子</a></div></li>'
+            )
+          : htmlResponse('<title>Just a moment...</title>', { status: 403 }),
+      { enabledSources, identityTrust: 'none' }
+    );
+    const view = await renderControllerFeed({
+      enabledSources,
+      gateway,
+      checkRestoredAccount,
+      nodeSeekSession: createTestSiteSessionViewModel('nodeseek')
+    });
+    const retry = await view.findByRole('button', { name: '重试' });
+    ready = true;
+    await fireEvent.press(retry);
+    await view.findByText('游客帖子');
+    expect(checkRestoredAccount).not.toHaveBeenCalled();
+  });
 
   it('keeps one verification action and an independent retry after closing linux.do verification (FEED-04)', async () => {
     const enabledSources: Source[] = ['linuxdo', 'nodeseek', 'v2ex'];

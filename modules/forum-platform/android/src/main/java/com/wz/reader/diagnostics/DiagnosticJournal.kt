@@ -3,11 +3,13 @@ package com.wz.reader
 import android.app.Activity
 import android.app.Application
 import android.content.ComponentCallbacks2
+import android.content.Intent
 import android.content.res.Configuration
 import android.os.Bundle
 import android.os.Process
 import android.os.SystemClock
 import android.util.Log
+import com.facebook.react.ReactActivity
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
@@ -285,13 +287,20 @@ object DiagnosticJournal {
         }
         override fun onActivityStopped(activity: Activity) {
           started = (started - 1).coerceAtLeast(0)
-          if (started == 0) recordApp("lifecycle", "success", mapOf("state" to "background"))
+          if (started == 0) recordActivityExit("background", activity)
         }
-        override fun onActivityCreated(activity: Activity, state: Bundle?) = Unit
+        override fun onActivityCreated(activity: Activity, state: Bundle?) = recordApp("lifecycle", "success", mapOf(
+          "state" to "activity-created", "isReactActivity" to (activity is ReactActivity),
+          "isNoHistory" to (((activity.intent?.flags ?: 0) and Intent.FLAG_ACTIVITY_NO_HISTORY) != 0)
+        ))
         override fun onActivityResumed(activity: Activity) = Unit
         override fun onActivityPaused(activity: Activity) = Unit
         override fun onActivitySaveInstanceState(activity: Activity, state: Bundle) = Unit
-        override fun onActivityDestroyed(activity: Activity) = Unit
+        override fun onActivityDestroyed(activity: Activity) = recordActivityExit("activity-destroyed", activity)
+        private fun recordActivityExit(state: String, activity: Activity) = recordApp("lifecycle", "success", mapOf(
+          "state" to state, "isReactActivity" to (activity is ReactActivity),
+          "isFinishing" to activity.isFinishing, "isChangingConfigurations" to activity.isChangingConfigurations
+        ))
       })
     } catch (_: Exception) { crashWriteFailureCount.incrementAndGet() }
     finally { android.os.Trace.endSection() }
@@ -317,6 +326,17 @@ object DiagnosticJournal {
 
   private fun recordApp(operation: String, outcome: String, fields: Map<String, Any>) =
     pendingBatch.enqueue("native", event(operation, outcome, fields).toString())
+
+  // Activity results can precede foregrounding or be lost before a picker promise settles.
+  // Keep only the Android result class, never the request code, Intent or file metadata.
+  internal fun recordActivityResult(resultCode: Int) {
+    val outcome = when (resultCode) {
+      Activity.RESULT_OK -> "success"
+      Activity.RESULT_CANCELED -> "canceled"
+      else -> "noop"
+    }
+    recordApp("lifecycle", outcome, mapOf("state" to "activity-result"))
+  }
 
   private val startupPhases = listOf(
     "diagnostics-start", "diagnostics-read", "diagnostics-written", "network-start", "network-client",

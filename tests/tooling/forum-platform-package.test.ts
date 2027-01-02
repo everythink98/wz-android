@@ -9,6 +9,25 @@ const native = (file: string) => readFileSync(`modules/forum-platform/android/${
 const xml = (file: string) => new XMLParser({ ignoreAttributes: false, attributeNamePrefix: '' }).parse(native(file));
 
 describe('forum platform Android packaging', () => {
+  it('keeps the React host alive for language and text settings without changing other activities', async () => {
+    const { withAndroidManifest } = nodeRequire('@expo/config-plugins');
+    const base = withAndroidManifest({ name: 'test', slug: 'test' }, (mod: unknown) => mod);
+    const config = nodeRequire('../../plugins/withForumPlatform')(base);
+    const changes = 'android:configChanges';
+    const host = { $: { 'android:name': '.MainActivity', [changes]: 'orientation|mcc' } };
+    const other = { $: { 'android:name': '.OtherActivity', [changes]: 'orientation' } };
+    const modResults = { manifest: { application: [{ activity: [other, host] }] } };
+    const apply = config.mods.android.manifest;
+    const first = await apply({ ...config, modResults });
+    const settings = host.$[changes].split('|');
+    expect(settings).toEqual(
+      expect.arrayContaining(['orientation', 'mcc', 'locale', 'layoutDirection', 'fontScale', 'fontWeightAdjustment'])
+    );
+    await apply(first);
+    expect(host.$[changes].split('|')).toEqual(settings);
+    expect(other.$[changes]).toBe('orientation');
+  });
+
   it('registers the terminal text module for Android through Expo autolinking', () => {
     const config = nodeRequire('../../modules/forum-platform/expo-module.config.json');
     expect(config.platforms).toContain('android');
@@ -80,11 +99,14 @@ describe('forum platform Android packaging', () => {
     expect(suppressions).toEqual([]);
   });
 
-  it('declares the Custom Tabs query in the library manifest', () => {
+  it('makes Custom Tabs and the system embedded photo provider discoverable to the app', () => {
     const manifest = xml('src/main/AndroidManifest.xml').manifest;
-    expect(manifest.queries.intent.action).toEqual({
-      'android:name': 'android.support.customtabs.action.CustomTabsService'
-    });
+    expect([manifest.queries.intent].flat()).toEqual(
+      expect.arrayContaining([
+        { action: { 'android:name': 'android.support.customtabs.action.CustomTabsService' } },
+        { action: { 'android:name': 'com.android.photopicker.core.embedded.EmbeddedService.BIND' } }
+      ])
+    );
   });
 
   it('limits APK URI grants to the private cache and files roots with an application-specific authority', () => {

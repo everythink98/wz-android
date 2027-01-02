@@ -32,6 +32,8 @@ linux.do 表情目录由查询客户端保留首次成功结果，订阅请求�
 
 ## 帖子或图片突然变慢时怎么读诊断
 
+首页「重试 NodeSeek」时，如果上次账号尚未确认且公开读取被拒，先看同站的 `account-reconcile`，再看账号确认后的列表读取。核对请求转入 WebView 后，`documentStatus` 来自交回内容的当前文档，`webViewErrorStatus` 来自原生主框架错误回调。页面跳转时二者可能属于不同文档。缺少有效文档状态时沿用原生错误，网站验证页始终按验证处理。不能从页面长度推断放行或登录成功。
+
 用 `requestId` 关联同一次应用请求，用 `callId` 对齐原生调用的各段事件。先确认同一进程、同一时间窗，再比较同站和其他站的请求。一次调用可能经过多次网关交换，按调用计数。缺少字段表示未经过该阶段或没有取到数据，0 毫秒也可能是耗时不足 1 毫秒。
 
 | 观察点 | 可以判断的范围 |
@@ -52,6 +54,10 @@ linux.do 表情目录由查询客户端保留首次成功结果，订阅请求�
 - 触控问题先在含外层手势的真实入口测试。评论视频需要带轻微移动的点击，仅瞬时点击会漏掉拦截。底栏的 48 dp 是最小高度，相邻点击区域还必须连续。
 
 ## 图片诊断怎么读
+
+主题回复和私信回复单选图片时，Android 16 及以上、Android 14 和 15 且 U 扩展至少为 15 的设备优先在原页面打开[内嵌系统相册](https://developer.android.com/training/data-storage/shared/photo-picker/embedded)。用户在相册确认后才复制图片，选中再取消不会上传。系统不支持、服务启动失败或用户点击「其他选图方式」时，仍可调用外部选择器。多选、视频和普通文件保留原入口。Android 主页面原地处理语言、布局方向、字号和字重变化。专项包沿用正式包的页面属性，单独声明允许的启动入口。
+
+选图后退到桌面时，按进程对齐 `pick-attachment`、`activity-result` 和上传请求。前者记录选择器调用和返回，成功只表示已取得文件。内嵌相册不产生 `activity-result`，这个事件记录外部页面返回成功、取消或其他。核对 `activity-created` 的 `isNoHistory` 启动标志，以及 `background` 和 `activity-destroyed` 的 `isReactActivity`、`isFinishing`、`isChangingConfigurations`，区分切到后台、结束主页面和配置重建。单凭取消上传无法判定进程崩溃。
 
 在主题退出时查看 `topic-body-media` 汇总。`runningHighWater` 统计在途请求，`warmHighWater` 统计获准加载且尚未显示的媒体，`displayCount` 是累计显示次数。三个图片峰值只统计协调器仍持有且已显示的图片，包含贴纸与封面，排除音视频本身。
 

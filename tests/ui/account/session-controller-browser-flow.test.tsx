@@ -494,9 +494,15 @@ describe('session controller browser flow', () => {
     }
   });
 
-  it.each([403, 404])(
-    'uses the current NodeSeek document status after an earlier %i and ignores late events from an old request',
-    async (initialStatus) => {
+  it.each([
+    { initialStatus: 403, navigationStatus: 200, finalStatus: 0 },
+    { initialStatus: 404, navigationStatus: 200, finalStatus: 403 },
+    { initialStatus: 403, navigationStatus: undefined, finalStatus: undefined },
+    { initialStatus: 404, navigationStatus: undefined, finalStatus: undefined },
+    { initialStatus: 403, navigationStatus: 200, finalStatus: 200, challenge: true }
+  ])(
+    'uses the current NodeSeek document status after an earlier $initialStatus and ignores late events (final $finalStatus)',
+    async ({ initialStatus, navigationStatus, finalStatus, challenge = false }) => {
       const hook = await renderSessionController();
       const bridge = await renderHook(() =>
         useHiddenBrowserFetchController({
@@ -537,20 +543,30 @@ describe('session controller browser flow', () => {
       const firstDocument = view.getByTestId('hidden-browser');
       const oldLoadStart = firstDocument.props.onMainFrameLoadStart;
       const oldHttpError = firstDocument.props.onHttpError;
-      const postDocument = async (html: string) => {
+      const postDocument = async (html: string, documentStatus?: number, blocked = false) => {
         const request = hook.result.current.hiddenBrowserFetchRequests.nodeSeek!;
         await fireEvent(
           view.getByTestId('hidden-browser'),
           'message',
-          webViewMessage({ type: 'nodeseek-browser-fetch', id: request.id, url: request.url, html }, request.url)
+          webViewMessage(
+            {
+              type: 'nodeseek-browser-fetch',
+              id: request.id,
+              url: request.url,
+              html,
+              documentStatus,
+              challenge: blocked
+            },
+            request.url
+          )
         );
       };
       try {
         await fireEvent(firstDocument, 'mainFrameLoadStart', { nativeEvent: { url: urls[0] } });
         await fireEvent(firstDocument, 'httpError', { nativeEvent: { url: urls[0], statusCode: initialStatus } });
-        // A new main document succeeds after the site's security page redirects.
-        await fireEvent(firstDocument, 'mainFrameLoadStart', { nativeEvent: { url: urls[0] } });
-        await postDocument('<article class="post-content">recovered document</article>');
+        // A same-URL replacement may report its DOM before the next native start callback.
+        if (!navigationStatus) await fireEvent(firstDocument, 'mainFrameLoadStart', { nativeEvent: { url: urls[0] } });
+        await postDocument('<article class="post-content">recovered document</article>', navigationStatus);
         const recovered = await responses[0]!;
         expect(recovered.status).toBe(200);
         await expect(recovered.text()).resolves.toContain('recovered document');
@@ -566,10 +582,16 @@ describe('session controller browser flow', () => {
           oldLoadStart?.({ nativeEvent: { url: urls[0] } });
           oldHttpError({ nativeEvent: { url: urls[0], statusCode: initialStatus === 403 ? 404 : 403 } });
         });
-        await postDocument('<main>still unavailable</main>');
+        await postDocument('<main>still unavailable</main>', finalStatus, challenge);
         const unavailable = await responses[1]!;
-        expect(unavailable.status).toBe(initialStatus);
-        await expect(unavailable.text()).resolves.toContain('still unavailable');
+        if (challenge) {
+          expect(unavailable.status).toBe(403);
+          expect(unavailable.headers.get('cf-mitigated')).toBe('challenge');
+          await expect(unavailable.text()).resolves.toBe('');
+        } else {
+          expect(unavailable.status).toBe(finalStatus || initialStatus);
+          await expect(unavailable.text()).resolves.toContain('still unavailable');
+        }
       } finally {
         await act(async () => {
           controllers.forEach((controller) => controller.abort());

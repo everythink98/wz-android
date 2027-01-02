@@ -78,10 +78,14 @@ index 80e6094..389a7af 100644
 +  private fun Cursor.column(name: String): Int? = getColumnIndex(name).takeIf { it >= 0 && !isNull(it) }
  }
 diff --git a/node_modules/expo-document-picker/android/src/main/java/expo/modules/documentpicker/DocumentPickerModule.kt b/node_modules/expo-document-picker/android/src/main/java/expo/modules/documentpicker/DocumentPickerModule.kt
-index 6ee5e2d..da9af44 100644
+index 6ee5e2dd..9d687bbd 100644
 --- a/node_modules/expo-document-picker/android/src/main/java/expo/modules/documentpicker/DocumentPickerModule.kt
 +++ b/node_modules/expo-document-picker/android/src/main/java/expo/modules/documentpicker/DocumentPickerModule.kt
-@@ -4,135 +4,266 @@ import android.app.Activity
+@@ -1,138 +1,319 @@
+ package expo.modules.documentpicker
+ 
+ import android.app.Activity
++import android.app.Dialog
  import android.content.Context
  import android.content.Intent
  import android.net.Uri
@@ -106,13 +110,17 @@ index 6ee5e2d..da9af44 100644
  import java.io.File
  import java.io.FileNotFoundException
  import java.io.FileOutputStream
--
--private const val OPEN_DOCUMENT_CODE = 4137
 +import java.io.IOException
 +import java.io.InputStream
 +import java.io.OutputStream
 +import java.util.BitSet
 +import java.util.Locale
+ 
+-private const val OPEN_DOCUMENT_CODE = 4137
++/** Optional activity-local presentation for copying a single image. Return an unshown dialog or null to use the external picker. */
++interface ImagePickerPresenter {
++  fun createDialog(activity: Activity, onResult: (Uri?) -> Unit, onBrowse: () -> Unit): Dialog?
++}
  
  class DocumentPickerModule : Module() {
 +  private companion object {
@@ -139,11 +147,14 @@ index 6ee5e2d..da9af44 100644
 -  private var pendingPromise: Promise? = null
 -  private var copyToCacheDirectory = true
 +  private val requestLock = Any()
++  private class Request(val promise: Promise, val options: DocumentPickerOptions)
 +  private sealed interface PickerState {
 +    data object Idle : PickerState
 +    data object Destroyed : PickerState
-+    data class Selecting(val promise: Promise, val options: DocumentPickerOptions, val code: Int) : PickerState
-+    data class Copying(val request: Selecting, val job: Job) : PickerState
++    sealed interface Pending : PickerState { val request: Request }
++    class Presenting(override val request: Request, val dialog: Dialog) : Pending
++    class External(override val request: Request, val code: Int) : Pending
++    class Copying(override val request: Request, val job: Job) : Pending
 +  }
 +  private var state: PickerState = PickerState.Idle
  
@@ -158,7 +169,7 @@ index 6ee5e2d..da9af44 100644
 +        when (state) {
 +          PickerState.Destroyed -> throw Exceptions.AppContextLost()
 +          PickerState.Idle -> Unit
-+          is PickerState.Selecting, is PickerState.Copying -> throw PickingInProgressException()
++          is PickerState.Pending -> throw PickingInProgressException()
 +        }
  
 -      if (options.type.isEmpty()) {
@@ -183,32 +194,30 @@ index 6ee5e2d..da9af44 100644
 +            require(limits.alternate == null || limits.alternate.maxBytes in 1L until Long.MAX_VALUE)
 +          }
 +        }
-+        val action = if (options.copyToCacheDirectory && options.type == listOf("image/*")) {
-+          Intent.ACTION_GET_CONTENT
-         } else {
--          options.type[0]
-+          Intent.ACTION_OPEN_DOCUMENT
-+        }
-+        val intent = Intent(action).apply {
-+          addCategory(Intent.CATEGORY_OPENABLE)
-+          putExtra(Intent.EXTRA_ALLOW_MULTIPLE, options.multiple)
-+          type = if (options.type.size > 1) {
-+            putExtra(Intent.EXTRA_MIME_TYPES, options.type.toTypedArray())
-+            "*/*"
-+          } else {
-+            options.type[0]
-+          }
-+        }
 +        val activity = appContext.throwingActivity
 +        check(!activity.isFinishing && !activity.isDestroyed) { "The document picker host has stopped." }
-+        val request = PickerState.Selecting(promise, options, reserveCode())
-+        state = request
-+        try {
-+          activity.startActivityForResult(intent, request.code)
-+        } catch (e: Exception) {
-+          releaseCode(request.code)
-+          if (state === request) state = PickerState.Idle
-+          throw e
++        val request = Request(promise, options)
++        val dialog = if (options.isImageCopy && !options.multiple) {
++          appContext.registry.getModule<ImagePickerPresenter>()?.createDialog(
++            activity,
++            onResult = { uri ->
++              takePresentation(request) {
++                if (uri == null) cancel(request) else receive(request, Intent().setData(uri))
++              }
++            },
++            onBrowse = { takePresentation(request) { launchExternal(activity, request) } }
++          )
++        } else null
++        if (dialog == null) {
++          launchExternal(activity, request)
+         } else {
+-          options.type[0]
++          state = PickerState.Presenting(request, dialog)
++          try {
++            dialog.show()
++          } catch (e: Exception) {
++            finish(promise) { promise.reject(e.toCodedException()) }
++          }
          }
        }
 -      appContext.throwingActivity.startActivityForResult(intent, OPEN_DOCUMENT_CODE)
@@ -218,54 +227,35 @@ index 6ee5e2d..da9af44 100644
      OnActivityResult { _, (requestCode, resultCode, intent) ->
 -      if (requestCode != OPEN_DOCUMENT_CODE || pendingPromise == null) {
 -        return@OnActivityResult
--      }
 +      synchronized(requestLock) {
-+        if (requestCode !in FIRST_CODE until END_CODE) {
-+          return@OnActivityResult
-+        }
++        if (requestCode !in FIRST_CODE until END_CODE) return@OnActivityResult
 +        releaseCode(requestCode)
-+        val request = state as? PickerState.Selecting ?: return@OnActivityResult
-+        if (request.code != requestCode) return@OnActivityResult
-+        val promise = request.promise
++        val current = state as? PickerState.External ?: return@OnActivityResult
++        if (current.code != requestCode) return@OnActivityResult
++        if (resultCode == Activity.RESULT_OK) receive(current.request, intent) else cancel(current.request)
+       }
++    }
  
 -      val promise = pendingPromise!!
-+        if (resultCode != Activity.RESULT_OK) {
-+          finish(promise) { promise.resolve(DocumentPickerResult(canceled = true)) }
-+          return@OnActivityResult
-+        }
- 
+-
 -      if (resultCode == Activity.RESULT_OK) {
-         try {
+-        try {
 -          if (intent?.clipData != null) {
 -            handleMultipleSelection(intent)
 -          } else {
 -            handleSingleSelection(intent)
-+          val selectedContext = context
-+          // Register ownership before the coroutine can settle or the scope can cancel it.
-+          val job = appContext.mainQueue.launch(start = CoroutineStart.LAZY) {
-+            val copies = mutableListOf<File>()
-+            try {
-+              val result = withContext(Dispatchers.IO) {
-+                val ioContext = currentCoroutineContext()
-+                readSelection(intent, selectedContext, request.options, copies) { ioContext.ensureActive() }
-+              }
-+              if (!finish(promise) { promise.resolve(result) }) deleteCopies(copies)
-+            } catch (e: Exception) {
-+              deleteCopies(copies)
-+              finish(promise) { promise.reject(e.toCodedException()) }
-+            }
++    OnActivityDestroys {
++      synchronized(requestLock) {
++        when (val pending = state) {
++          is PickerState.Presenting -> {
++            cancel(pending.request)
++            pending.dialog.dismiss()
            }
-+          state = PickerState.Copying(request, job)
-+          // A cancelled scope may prevent the launch body (including finally) from running.
-+          job.invokeOnCompletion { cause ->
-+            if (cause != null) {
-+              finish(promise) { promise.reject(cause.toCodedException()) }
-+            }
-+          }
-+          job.start()
-         } catch (e: Exception) {
+-        } catch (e: Exception) {
 -          promise.reject(e.toCodedException())
-+          finish(promise) { promise.reject(e.toCodedException()) }
++          // A replacement Activity can deliver an external result to the same AppContext.
++          is PickerState.External -> if (appContext.currentActivity?.isFinishing == true) cancel(pending.request)
++          else -> Unit
          }
 -      } else {
 -        promise.resolve(
@@ -275,14 +265,16 @@ index 6ee5e2d..da9af44 100644
 +    }
  
 -      pendingPromise = null
-+    OnActivityDestroys {
-+      // A replacement Activity can deliver the result to the same AppContext.
-+      if (appContext.currentActivity?.isFinishing == true) synchronized(requestLock) {
-+        val request = state as? PickerState.Selecting ?: return@synchronized
-+        finish(request.promise) { request.promise.resolve(DocumentPickerResult(canceled = true)) }
++    OnDestroy {
++      synchronized(requestLock) {
++        val pending = state
++        state = PickerState.Destroyed
++        if (pending is PickerState.Pending) pending.request.promise.reject(Exceptions.AppContextLost())
++        if (pending is PickerState.Presenting) pending.dialog.dismiss()
++        if (pending is PickerState.Copying) pending.job.cancel()
 +      }
      }
--  }
+   }
  
 -  private fun copyDocumentToCacheDirectory(documentUri: Uri, name: String): Uri {
 -    val outputFilePath = FileUtilities.generateOutputPath(
@@ -298,19 +290,84 @@ index 6ee5e2d..da9af44 100644
 -          FileUtils.copy(inputStream, outputStream)
 -        } else {
 -          inputStream.copyTo(outputStream)
-+    OnDestroy {
-+      synchronized(requestLock) {
-+        val pending = state
-+        state = PickerState.Destroyed
-+        when (pending) {
-+          is PickerState.Selecting -> pending.promise.reject(Exceptions.AppContextLost())
-+          is PickerState.Copying -> {
-+            pending.request.promise.reject(Exceptions.AppContextLost())
-+            pending.job.cancel()
++  // Ignore stale dialog callbacks, including ones that arrive after a handoff to the file browser.
++  private fun takePresentation(request: Request, action: () -> Unit) {
++    synchronized(requestLock) {
++      val current = state as? PickerState.Presenting ?: return
++      if (current.request !== request) return
++      try {
++        action()
++      } catch (e: Exception) {
++        finish(request.promise) { request.promise.reject(e.toCodedException()) }
++      } finally {
++        current.dialog.dismiss()
++      }
++    }
++  }
++
++  private val DocumentPickerOptions.isImageCopy: Boolean
++    get() = copyToCacheDirectory && type == listOf("image/*")
++
++  private fun launchExternal(activity: Activity, request: Request) {
++    val options = request.options
++    val action = if (options.isImageCopy) {
++      Intent.ACTION_GET_CONTENT
++    } else {
++      Intent.ACTION_OPEN_DOCUMENT
++    }
++    val intent = Intent(action).apply {
++      addCategory(Intent.CATEGORY_OPENABLE)
++      putExtra(Intent.EXTRA_ALLOW_MULTIPLE, options.multiple)
++      type = if (options.type.size > 1) {
++        putExtra(Intent.EXTRA_MIME_TYPES, options.type.toTypedArray())
++        "*/*"
++      } else {
++        options.type[0]
++      }
++    }
++    val current = PickerState.External(request, reserveCode())
++    state = current
++    try {
++      activity.startActivityForResult(intent, current.code)
++    } catch (e: Exception) {
++      releaseCode(current.code)
++      finish(request.promise) { request.promise.reject(e.toCodedException()) }
++    }
++  }
++
++  private fun cancel(request: Request) {
++    finish(request.promise) { request.promise.resolve(DocumentPickerResult(canceled = true)) }
++  }
++
++  private fun receive(request: Request, intent: Intent?) {
++    val promise = request.promise
++
++    try {
++      val selectedContext = context
++      // Register ownership before the coroutine can settle or the scope can cancel it.
++      val job = appContext.mainQueue.launch(start = CoroutineStart.LAZY) {
++        val copies = mutableListOf<File>()
++        try {
++          val result = withContext(Dispatchers.IO) {
++            val ioContext = currentCoroutineContext()
++            readSelection(intent, selectedContext, request.options, copies) { ioContext.ensureActive() }
 +          }
-+          PickerState.Idle, PickerState.Destroyed -> Unit
++          if (!finish(promise) { promise.resolve(result) }) deleteCopies(copies)
++        } catch (e: Exception) {
++          deleteCopies(copies)
++          finish(promise) { promise.reject(e.toCodedException()) }
          }
        }
++      state = PickerState.Copying(request, job)
++      // A cancelled scope may prevent the launch body (including finally) from running.
++      job.invokeOnCompletion { cause ->
++        if (cause != null) {
++          finish(promise) { promise.reject(cause.toCodedException()) }
++        }
++      }
++      job.start()
++    } catch (e: Exception) {
++      finish(promise) { promise.reject(e.toCodedException()) }
      }
 -    return Uri.fromFile(outputFile)
    }
@@ -326,11 +383,7 @@ index 6ee5e2d..da9af44 100644
 +  private fun finish(promise: Promise, settle: () -> Unit): Boolean {
 +    // Module destruction can arrive off the main queue. Never settle a later request.
 +    synchronized(requestLock) {
-+      val pending = when (val current = state) {
-+        is PickerState.Selecting -> current.promise
-+        is PickerState.Copying -> current.request.promise
-+        PickerState.Idle, PickerState.Destroyed -> return false
-+      }
++      val pending = (state as? PickerState.Pending)?.request?.promise
 +      if (pending !== promise) return false
 +      state = PickerState.Idle
 +      settle()

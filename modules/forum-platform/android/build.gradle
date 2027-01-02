@@ -102,6 +102,7 @@ dependencies {
   implementation("androidx.media3:media3-exoplayer-hls:${media3Version}")
   implementation("androidx.media3:media3-ui:${media3Version}")
   implementation project(':react-native-webview')
+  implementation(expoModule.getExpoDependency('expo-document-picker'))
   implementation(expoModule.getExpoDependency('expo-notifications'))
   implementation('androidx.browser:browser:1.10.0')
   implementation('org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2')

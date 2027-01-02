@@ -136,6 +136,24 @@ describe('hidden browser fetch scripts', () => {
     },
     { type: 'nodeseek-login', script: NODESEEK_LOGIN_PROBE_SCRIPT }
   ] as const;
+  it.each([200, 403])('sends the status of the same navigation that produced the account DOM (%i)', (status) => {
+    const dom = new JSDOM(
+      '<div role="navigation"><a href="/signIn.html">登录</a><a href="/register.html">注册</a></div>',
+      { url: 'https://www.nodeseek.com/', runScripts: 'outside-only' }
+    );
+    const page = dom.window;
+    const postMessage = vi.fn();
+    Object.defineProperty(page, 'ReactNativeWebView', { value: { postMessage } });
+    Object.defineProperty(page.performance, 'getEntriesByType', {
+      value: (kind: string) => (kind === 'navigation' ? [{ responseStatus: status }] : [])
+    });
+    try {
+      page.eval(nodeSeekBrowserDocument(7, 'account'));
+      expectBrowserResponse(postMessage, 'nodeseek', { challenge: false, documentStatus: status });
+    } finally {
+      page.close();
+    }
+  });
   it.each(nodeSeekAccountScripts)(
     'parses the shipped $type script under the WebView 83 ECMAScript grammar',
     ({ script }) => {

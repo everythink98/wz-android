@@ -102,10 +102,17 @@ function finishBrowserFetchSuccess(
   source: BrowserSource,
   status: number,
   contentLength: number,
-  isChallenge: boolean
+  isChallenge: boolean,
+  documentStatus?: number
 ) {
   const fields = { source, channel: 'webview' as const, status };
-  markDiagnosticStage(request.diagnosticTrace, 'parse', { ...fields, contentLength, isChallenge });
+  markDiagnosticStage(request.diagnosticTrace, 'parse', {
+    ...fields,
+    contentLength,
+    isChallenge,
+    documentStatus,
+    webViewErrorStatus: request.httpErrorStatus
+  });
   if (request.diagnosticOwnsTrace) {
     finishDiagnosticTrace(request.diagnosticTrace, isChallenge ? 'blocked' : status >= 400 ? 'failure' : 'success', {
       ...fields,
@@ -268,9 +275,16 @@ export function useSessionController({
           current.reject(new LinuxDoCloudflareError());
           return;
         }
-        const status = (source === 'nodeseek' && data.httpErrorStatus) || current.httpErrorStatus;
-        const response = forumBrowserResponse(body, challenge, status, data.url);
-        finishBrowserFetchSuccess(current, source, response.status, body.length, challenge);
+        // Native HTTP errors belong to a navigation, not the whole queued request.
+        // A replacement document can arrive at the same URL before its native start event.
+        const reported = source === 'nodeseek' ? data.documentStatus : undefined;
+        const documentStatus =
+          reported === 200 ||
+          (reported !== undefined && Number.isInteger(reported) && reported >= 400 && reported <= 599)
+            ? reported
+            : undefined;
+        const response = forumBrowserResponse(body, challenge, documentStatus ?? current.httpErrorStatus, data.url);
+        finishBrowserFetchSuccess(current, source, response.status, body.length, challenge, documentStatus);
         current.resolve(response);
       });
     };

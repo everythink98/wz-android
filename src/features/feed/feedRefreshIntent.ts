@@ -1,8 +1,8 @@
 import type { FeedResponse, Source } from '@/domain/forum/models';
 
-type Origin = 'pull' | 'foreground' | { retry: Source };
+export type FeedRefreshOrigin = 'pull' | 'foreground' | { retry: Source };
 export type FeedAnchor = { key: string; offset: number };
-type Request = { origin: Origin; anchor?: FeedAnchor };
+type Request = { origin: FeedRefreshOrigin; anchor?: FeedAnchor };
 type Focus = { phase: 'visible' | 'due' } | { phase: 'away'; since: number };
 
 export function createFeedRefreshIntent() {
@@ -10,7 +10,7 @@ export function createFeedRefreshIntent() {
   let landing: { anchor: FeedAnchor; page: FeedResponse } | undefined;
   let focus: Focus = { phase: 'visible' };
   return {
-    begin(origin: Origin = 'pull') {
+    begin(origin: FeedRefreshOrigin = 'pull') {
       landing = undefined;
       pending = { origin };
       return pending;

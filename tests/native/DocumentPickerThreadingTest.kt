@@ -1,6 +1,7 @@
 package com.wz.reader
 
 import android.app.Activity
+import android.app.Dialog
 import android.content.ClipData
 import android.content.ContentProvider
 import android.content.ContentValues
@@ -20,6 +21,9 @@ import expo.modules.documentpicker.DocumentPickerFileSizeOverride
 import expo.modules.documentpicker.DocumentPickerModule
 import expo.modules.documentpicker.DocumentPickerOptions
 import expo.modules.documentpicker.DocumentPickerResult
+import expo.modules.documentpicker.ImagePickerPresenter
+import expo.modules.kotlin.modules.Module
+import expo.modules.kotlin.modules.ModuleDefinition
 import expo.modules.kotlin.Promise
 import expo.modules.kotlin.events.EventName
 import expo.modules.kotlin.events.OnActivityResultPayload
@@ -83,6 +87,89 @@ class DocumentPickerThreadingTest {
         if (::provider.isInitialized) provider.release.countDown()
         if (::harness.isInitialized) harness.tearDown()
         else if (::activity.isInitialized) activity.finish()
+    }
+
+    @Test
+    fun selectingAnImageInPlaceKeepsTheHostAndUsesTheBoundedCopyExactlyOnce() {
+        val picker = TestPresenter()
+        appContext.registry.register(picker, null)
+        val promise = pick(limits = DocumentPickerCopyLimits(maxBytes = 5, maxFiles = 1))
+        assertEquals("Selecting a photo must not background the editor", 0, lastCode)
+        val session = picker.sessions.single()
+        session.result(uri("chosen"))
+        session.browse()
+        session.result(uri("late"))
+        awaitSettlement(promise)
+        assertNull(shadowOf(activity).nextStartedActivityForResult)
+        assertEquals(1, session.closes)
+        assertEquals(listOf("chosen"), provider.opened)
+        assertArrayEquals(provider.bytes, File(requireNotNull(promise.value?.assets?.single()?.uri?.path)).readBytes())
+        val over = pick(limits = DocumentPickerCopyLimits(maxBytes = 4, maxFiles = 1))
+        picker.sessions.last().result(uri("large"))
+        awaitSettlement(over)
+        assertEquals(uri("large"), over.value?.assets?.single()?.uri)
+        assertEquals(listOf("chosen"), provider.opened)
+    }
+
+    @Test
+    fun cancelledOrDetachedPresentationsCannotAffectAnotherSelectionOrOpenFiles() {
+        val picker = TestPresenter()
+        appContext.registry.register(picker, null)
+        val first = pick()
+        val cancelled = picker.sessions.single()
+        cancelled.result(null)
+        assertEquals(true, first.value?.canceled)
+        val second = pick()
+        val detached = picker.sessions.last()
+        holder.post(EventName.ACTIVITY_DESTROYS)
+        assertEquals(true, second.value?.canceled)
+        activity = Robolectric.buildActivity(Activity::class.java).setup().get()
+        val third = pick()
+        cancelled.result(uri("old"))
+        detached.browse()
+        assertEquals(0, third.settlements)
+        assertNull(shadowOf(activity).nextStartedActivityForResult)
+        holder.post(EventName.MODULE_DESTROY)
+        picker.sessions.last().result(uri("closed"))
+        assertNotNull(third.error)
+        assertEquals(1, third.settlements)
+        assertEquals(listOf(1, 1, 1), picker.sessions.map { it.closes })
+        assertEquals(0, provider.reads)
+    }
+
+    @Test
+    fun browsingFilesTransfersTheSameRequestOnceAndMultipleSelectionRemainsExternal() {
+        val picker = TestPresenter()
+        appContext.registry.register(picker, null)
+        val promise = pick()
+        val session = picker.sessions.single()
+        session.browse()
+        val external = requireNotNull(shadowOf(activity).nextStartedActivityForResult)
+        assertEquals(Intent.ACTION_GET_CONTENT, external.intent.action)
+        assertEquals(1, session.closes)
+        session.result(null)
+        session.browse()
+        assertNull(shadowOf(activity).nextStartedActivityForResult)
+        assertEquals(0, promise.settlements)
+        result(Intent().setData(uri("external")), requestCode = external.requestCode)
+        awaitSettlement(promise)
+        assertEquals(listOf("external"), provider.opened)
+        assertPickerIntent(Intent.ACTION_GET_CONTENT, multiple = true)
+        assertEquals(1, picker.sessions.size)
+    }
+
+    private class TestPresenter : Module(), ImagePickerPresenter {
+        class Session(activity: Activity, val result: (Uri?) -> Unit, val browse: () -> Unit) : Dialog(activity) {
+            var closes = 0
+            override fun dismiss() {
+                closes++
+                super.dismiss()
+            }
+        }
+        val sessions = mutableListOf<Session>()
+        override fun definition() = ModuleDefinition { Name("TestImagePresenter") }
+        override fun createDialog(activity: Activity, onResult: (Uri?) -> Unit, onBrowse: () -> Unit) =
+            Session(activity, onResult, onBrowse).also { sessions.add(it) }
     }
 
     @Test

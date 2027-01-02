@@ -303,6 +303,7 @@ export const NODESEEK_BROWSER_FETCH_SCRIPT = `
       url: location.href,
       title: document.title || "",
       challenge,
+      documentStatus: performance.getEntriesByType?.("navigation")?.[0]?.responseStatus,
       html: challenge ? "" : (json || anonymousAccountHtml || postHtml || windowConfigUserHtml()),
       userAgent: navigator.userAgent || ""
     });

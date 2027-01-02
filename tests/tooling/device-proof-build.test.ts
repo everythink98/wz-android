@@ -3,6 +3,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { execFileSync } from 'node:child_process';
 import { copyFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
+import { XMLParser } from 'fast-xml-parser';
 import { buildDeviceProof, deviceProofFixture } from '../../scripts/device-proof-build.mjs';
 import { checkAndroidArtifact } from '../../scripts/android-artifact.mjs';
 import { writeAndroidStartupFixture } from './androidStartupFixture.mjs';
@@ -125,6 +126,12 @@ it.each([
     scheme: 'wzfixturev2'
   });
   expect(init).toContain("applicationId = 'com.wz.reader.probe'");
-  expect(manifest).toContain('android:name="com.wz.reader.MainActivity" tools:node="replace"');
-  expect(manifest.match(/android:scheme="[^"]*"/gu)).toEqual(['android:scheme="wzfixturev2"']);
+  const host = new XMLParser({ ignoreAttributes: false, attributeNamePrefix: '' }).parse(manifest).manifest.application
+    .activity;
+  expect(host['android:name']).toBe('com.wz.reader.MainActivity');
+  expect(host['tools:node']).toBe('mergeOnlyAttributes');
+  expect(host['android:configChanges']).toBeUndefined();
+  expect(
+    host['intent-filter'].flatMap((filter: { data?: Record<string, string> }) => filter.data?.['android:scheme'] ?? [])
+  ).toEqual(['wzfixturev2']);
 });

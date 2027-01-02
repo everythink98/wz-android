@@ -9,7 +9,7 @@ import { unsignedReleaseChildEnv } from './release-environment.mjs';
 export const offlineEntry = 'dev/e2e/index.tsx';
 export const offlinePackage = 'com.wz.reader.e2e';
 
-// Keep the Android namespace (native classes) but never claim the reader's login callbacks.
+// Inherit the production host attributes, but replace its intent filters to isolate login callbacks.
 export function proofManifest({
   offline = false,
   scheme = '',
@@ -26,10 +26,7 @@ export function proofManifest({
     ${debug ? 'android:debuggable="true" tools:ignore="HardcodedDebugMode"' : ''}
     ${networkConfig ? `android:networkSecurityConfig="@xml/${networkConfig}"` : ''}>
     ${javaFault ? '<activity android:name="com.wz.reader.DiagnosticsProofFaultActivity" android:exported="true"/>' : ''}
-    <activity android:name="com.wz.reader.MainActivity" tools:node="replace" android:exported="true"
-      android:configChanges="keyboard|keyboardHidden|orientation|screenSize|screenLayout|uiMode|smallestScreenSize|assetsPaths"
-      android:launchMode="singleTask" android:windowSoftInputMode="adjustResize"
-      android:theme="@style/Theme.App.SplashScreen" android:screenOrientation="portrait">
+    <activity android:name="com.wz.reader.MainActivity" tools:node="mergeOnlyAttributes">
       <intent-filter>
         <action android:name="android.intent.action.MAIN"/>
         <category android:name="android.intent.category.LAUNCHER"/>

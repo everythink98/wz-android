@@ -1,5 +1,6 @@
 const {
   AndroidConfig,
+  withAndroidManifest,
   withAppBuildGradle,
   withGradleProperties,
   withMainActivity,
@@ -24,6 +25,14 @@ function injectForumMainApplication(contents) {
 }
 
 module.exports = function withForumPlatform(config) {
+  config = withAndroidManifest(config, (mod) => {
+    // Recreating the React host unmounts the editor that owns the pending picker result.
+    const activity = AndroidConfig.Manifest.getMainActivityOrThrow(mod.modResults).$;
+    const changes = new Set((activity['android:configChanges'] ?? '').split('|').filter(Boolean));
+    for (const change of ['locale', 'layoutDirection', 'fontScale', 'fontWeightAdjustment']) changes.add(change);
+    activity['android:configChanges'] = [...changes].join('|');
+    return mod;
+  });
   config = withAppBuildGradle(config, (mod) => {
     const rules = [
       "android.androidResources.noCompress.add('ttf')",

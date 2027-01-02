@@ -9,11 +9,10 @@ type BrowserMessage = {
   userAgent?: string;
   challenge?: boolean;
   error?: string;
-  httpErrorStatus?: number;
 };
 
 export type BrowserMessages = {
-  'nodeseek-browser-fetch': BrowserMessage & { html?: string };
+  'nodeseek-browser-fetch': BrowserMessage & { html?: string; documentStatus?: number };
   'linuxdo-browser-fetch': BrowserMessage & {
     body?: string;
     failureReason?: LinuxDoHiddenBrowserFailureReason;

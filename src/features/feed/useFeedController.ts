@@ -70,7 +70,7 @@ import { useScopedVisit, type ScopedVisit } from '@/ui/hooks/useScopedVisit';
 
 import { categoryQuery } from './categoryQuery';
 import { createFeedVerification, type FeedChallenge } from './feedVerification';
-import { createFeedRefreshIntent, type FeedAnchor } from './feedRefreshIntent';
+import { createFeedRefreshIntent, type FeedAnchor, type FeedRefreshOrigin } from './feedRefreshIntent';
 import { useFeedSelection } from './useFeedSelection';
 import { useLinuxDoNewTopics } from './useLinuxDoNewTopics';
 import type { FeedPageTiming } from './newTopicBatch';
@@ -324,26 +324,28 @@ export function useFeedController(options: FeedOptions) {
     for (const site of restoringSites) prepareRestored(site);
   }, [restoringSites, prepareRestored, target]);
 
-  const priorError = client.getQueryState(key)?.error;
+  const prior = client.getQueryState<Pages>(key);
+  const priorError = prior?.error;
   const awaitingAction =
     priorError instanceof RejectedFeedPage &&
     priorError.next &&
     Object.values(priorError.errors).some((e) => e?.kind === 'verification-required');
+  // Account checks can change the query while the tab is hidden. Rows carried
+  // into the new query need the same subscription as rows already in cache.
+  const previousList = previous.current;
+  const carried =
+    all && !prior?.data && previousList?.visit === visit && previousList.entry.state.data
+      ? carryFeed(previousList.entry.state.data.pages, previousList.sites, sites)
+      : undefined;
   const feed: FirstPageInfiniteQueryOptions<Page, Position> = {
     queryKey: key,
     initialPageParam: first,
-    initialData: () => {
-      const last = previous.current;
-      if (!all || !last || last.visit !== visit) return;
-      const pages = last.entry.state.data?.pages;
-      const opening = pages && carryFeed(pages, last.sites, sites);
-      if (opening) return firstPage(opening);
-    },
+    initialData: carried && firstPage(carried),
     // Rows can be visible while the first read still needs to run or resume.
     staleTime: ({ state }) => (openingPage(state.data) ? 0 : Infinity),
     refetchOnMount: ({ state }) => !!openingPage(state.data),
     enabled: enabled && !awaitingAction && !onlyRestricted,
-    subscribed: enabled || !!client.getQueryData(key),
+    subscribed: enabled || !!prior?.data || !!carried,
     getNextPageParam: (page, _, position) => after(page, position),
     queryFn: async ({ signal, pageParam }) => {
       const cached = client.getQueryData<Pages>(key);
@@ -642,13 +644,40 @@ export function useFeedController(options: FeedOptions) {
   const verify =
     blocked ?? (ld?.kind === 'verification-required' ? { source: 'linuxdo' as const, message: ld.message } : undefined);
 
-  const refreshFeed = async (origin: 'pull' | 'foreground' | { retry: Source } = 'pull') => {
+  // Retrying a denied public read cannot confirm a restored account. A full
+  // refresh of a readable aggregate must still update its other sources.
+  const accountRetries = (origin: FeedRefreshOrigin) => {
+    if (!account || accountSurfaceActive || origin === 'foreground' || (origin === 'pull' && all && hasData)) return [];
+    return sites.flatMap((site) => {
+      const { source } = site;
+      if (typeof origin === 'object' && source !== origin.retry) return [];
+      if (!isSessionSource(source) || site.state !== 'ready' || site.lane !== 'public') return [];
+      if (!isAuth(errors[source]) && errors[source]?.kind !== 'permission-denied') return [];
+      const check = accountCheck(account.sessions[source]);
+      return check.action === 'retry' || check.checking ? [source] : [];
+    });
+  };
+
+  const refreshFeed = async (origin: FeedRefreshOrigin = 'pull') => {
     if (!access.isCurrent()) return;
     const mine = refresh.begin(origin);
     let replacement: Page | undefined;
 
-    verification.reset(feedScope, verify);
     try {
+      const recheck = accountRetries(origin);
+      if (recheck.length) {
+        redraw();
+        await Promise.all(
+          recheck.map(async (source) => {
+            const result = await account?.checkRestoredAccount(source, 'retry');
+            if (result?.status === 'unknown' && access.isCurrent() && refresh.owns(mine))
+              notify(`${sourceLabel(source)} 账号核对失败，${result.error}`);
+          })
+        );
+        // A confirmed identity changes the read plan, which owns the new query.
+        return;
+      }
+      verification.reset(feedScope, verify);
       if (origin === 'pull' && needsRetry && !checking) {
         const check = current.current.account?.checkRestoredAccount('yaohuo', 'retry');
         if (onlyRestricted) await check;

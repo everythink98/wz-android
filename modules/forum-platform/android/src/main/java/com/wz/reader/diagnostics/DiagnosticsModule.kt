@@ -1,7 +1,10 @@
 package com.wz.reader
 
+import android.app.Activity
+import android.content.Intent
 import com.facebook.react.BaseReactPackage
 import com.facebook.react.bridge.Arguments
+import com.facebook.react.bridge.BaseActivityEventListener
 import com.facebook.react.bridge.NativeModule
 import com.facebook.react.bridge.Promise
 import com.facebook.react.bridge.ReactApplicationContext
@@ -11,6 +14,22 @@ import com.facebook.react.module.model.ReactModuleInfo
 import com.facebook.react.module.model.ReactModuleInfoProvider
 
 class DiagnosticsModule(context: ReactApplicationContext) : ReactContextBaseJavaModule(context) {
+  private val results = object : BaseActivityEventListener() {
+    override fun onActivityResult(activity: Activity, requestCode: Int, resultCode: Int, data: Intent?) {
+      DiagnosticJournal.recordActivityResult(resultCode)
+    }
+  }
+
+  override fun initialize() {
+    super.initialize()
+    reactApplicationContext.addActivityEventListener(results)
+  }
+
+  override fun invalidate() {
+    reactApplicationContext.removeActivityEventListener(results)
+    super.invalidate()
+  }
+
   override fun getName() = "DiagnosticsModule"
   override fun getConstants(): Map<String, Any> = DiagnosticJournal.context()
 

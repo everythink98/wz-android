@@ -1,5 +1,5 @@
 import { inactiveNewTopics, inactiveReading } from '../../helpers/reading';
-import { testReadAccess } from '../../helpers/readPlans';
+import { queryPlan, testReadAccess } from '../../helpers/readPlans';
 import { nativeHostMocks } from '../nativeHostMocks';
 jest.mock('@/platform/storage/readerDataStore', () => ({
   queryReaderCategories: jest.fn(async () => []),
@@ -743,6 +743,37 @@ describe('content-source management navigation', () => {
       await actAndWait(() => mockFeedLoadMoreCallbacks.at(-1)!());
       expect(fetchPage).toHaveBeenNthCalledWith(3, '7');
       await view.findByText(second.title);
+    });
+
+    it('keeps a partial home list when an account check changes the read plan off screen', async () => {
+      const getFeed = jest
+        .fn<ReadGateway['getFeed']>()
+        .mockImplementationOnce(async (...args) => {
+          const { opening, signal } = args[0];
+          if (opening?.phase === 'preview') opening.publish({ phase: 'preview', items: [first], errors: {} });
+          await new Promise<void>((resolve) => signal?.addEventListener('abort', () => resolve(), { once: true }));
+          return emptyFeed;
+        })
+        .mockResolvedValue({ ...emptyFeed, items: [first, second] });
+      const view = await openHome(getFeed);
+      await fireEvent.press(view.getByTestId('main-tab-more'));
+      const gateway = {
+        ...readGateway,
+        getFeed,
+        ...testReadAccess((source, operation) =>
+          source === 'nodeseek' ? queryPlan(source, operation, 'confirmed') : readGateway.getReadPlan(source, operation)
+        )
+      };
+      const runtime = { ...feedRuntime, account: { ...feedRuntime.account, readGateway: gateway } };
+      await view.rerender(<Navigator feedRuntimeValue={runtime} queryClient={client} />);
+      await elapse(6 * minute);
+      expect(getFeed).toHaveBeenCalledTimes(1);
+      expect(
+        client.getQueriesData({ queryKey: forumQueryKeys.feedPrefix('all') }).map(([, data]) => data)
+      ).toMatchObject([{ pages: [{ items: [first] }] }]);
+      await fireEvent.press(view.getByTestId('main-tab-feed'));
+      await view.findByText(second.title);
+      expect(getFeed.mock.calls[1][0].opening?.items).toEqual([first]);
     });
 
     it('releases the old list and a failed first read after five minutes off screen', async () => {

@@ -1,6 +1,7 @@
 import * as DocumentPicker from 'expo-document-picker';
 import { Directory, File, Paths } from 'expo-file-system';
 import { focusManager } from '@tanstack/react-query';
+import { beginDiagnosticTrace, finishDiagnosticTrace } from '@/platform/diagnostics/diagnostics';
 import { RequestCanceledError, withAbortableTimeout } from '@/platform/network/request';
 
 type AttachmentPickerOptions = NonNullable<DocumentPicker.DocumentPickerOptions['copyLimits']> & {
@@ -15,19 +16,29 @@ export async function withPickedAttachmentCopies<T>(
   consume: (result: DocumentPicker.DocumentPickerResult) => T | Promise<T>
 ): Promise<T> {
   if (signal.aborted) throw new RequestCanceledError();
-  const result = await DocumentPicker.getDocumentAsync({
-    type,
-    multiple,
-    copyToCacheDirectory: true,
-    copyLimits
-  }).catch((error: unknown) => {
+  const trace = beginDiagnosticTrace('media', 'pick-attachment', { provider: 'document-picker' });
+  let result: DocumentPicker.DocumentPickerResult;
+  try {
+    result = await DocumentPicker.getDocumentAsync({
+      type,
+      multiple,
+      copyToCacheDirectory: true,
+      copyLimits
+    });
+  } catch (error) {
+    finishDiagnosticTrace(trace, 'failure', { isAborted: signal.aborted });
     if (error && typeof error === 'object' && 'code' in error && error.code === 'ERR_PICKER_FILE_COUNT') {
       throw new Error(maxFilesMessage || '选择的文件数量超出上限', { cause: error });
     }
     throw error;
-  });
+  }
   try {
-    if (!result.canceled && !focusManager.isFocused()) {
+    const isFocused = focusManager.isFocused();
+    finishDiagnosticTrace(trace, result.canceled ? 'canceled' : 'success', {
+      isAborted: signal.aborted,
+      isFocused
+    });
+    if (!result.canceled && !isFocused) {
       // Android can deliver the picker result before React Native reports the app active.
       const foreground = Promise.withResolvers<void>();
       const unsubscribe = focusManager.subscribe((focused) => {

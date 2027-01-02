@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { focusManager } from '@tanstack/react-query';
 import * as DocumentPicker from 'expo-document-picker';
+import { setDiagnosticWriter } from '@/platform/diagnostics/diagnostics';
+import type { DiagnosticEvent } from '@/platform/diagnostics/diagnosticPolicy';
 import { withPickedAttachmentCopies } from './pickedAttachmentCopies';
 import { RequestCanceledError } from '@/platform/network/request';
 import { expectNoCalls } from '../../../tests/unit/checks';
@@ -79,6 +81,7 @@ describe('withPickedAttachmentCopies', () => {
   });
 
   afterEach(() => {
+    setDiagnosticWriter(null);
     focusManager.setFocused(undefined);
     vi.restoreAllMocks();
     vi.useRealTimers();
@@ -141,6 +144,10 @@ describe('withPickedAttachmentCopies', () => {
   }
 
   it.each(['timeout', 'abort'])('cancels the foreground wait on %s and deletes only picker copies', async (reason) => {
+    const events: DiagnosticEvent[] = [];
+    setDiagnosticWriter((event) => {
+      events.push(event);
+    });
     const { controller, consume, result, expectCleanup } = pickInBackground();
     const canceled = expect(result).rejects.toBeInstanceOf(RequestCanceledError);
     if (reason === 'timeout') await vi.advanceTimersByTimeAsync(5000);
@@ -150,6 +157,11 @@ describe('withPickedAttachmentCopies', () => {
       controller.abort();
     }
     await canceled;
+    expect(events.filter((event) => event.operation === 'pick-attachment')).toMatchObject([
+      { phase: 'intent', provider: 'document-picker' },
+      { phase: 'finish', outcome: 'success', isFocused: false, isAborted: false }
+    ]);
+    expect(JSON.stringify(events)).not.toMatch(/photo\.jpg|storage\/emulated|DocumentPicker\//);
     expect(consume).not.toHaveBeenCalled();
     expectCleanup();
   });
